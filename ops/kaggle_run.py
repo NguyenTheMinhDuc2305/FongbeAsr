@@ -148,16 +148,22 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
             cell["outputs"], cell["execution_count"] = [], None
     if mode == "diagnose":
         # CPU-only (no GPU quota): clone pinned commit, run 2-rank Gloo determinism/resume diagnosis.
-        clone = "".join(nb["cells"][1]["source"]).replace(
-            'subprocess.run(["bash", "bash/setup.sh"], cwd=PROJECT, check=True)',
+        setup_line = 'subprocess.run(["bash", "bash/setup.sh", CONFIG], cwd=PROJECT, check=True)'
+        clone = "".join(nb["cells"][1]["source"])
+        if setup_line not in clone:
+            raise RuntimeError("Notebook setup line changed; update the diagnose patch")
+        clone = clone.replace(
+            setup_line,
             'subprocess.run(["python", "-m", "pip", "install", "--quiet", "-r", "requirements.txt"], cwd=PROJECT, check=True)\n'
+            'if (PROJECT / "requirements-w2v.txt").exists():\n'
+            '    subprocess.run(["python", "-m", "pip", "install", "--quiet", "-r", "requirements-w2v.txt"], cwd=PROJECT, check=True)\n'
             'r = subprocess.run(["python", "-m", "tests.ddp_diagnose"], cwd=PROJECT)\n'
             'import shutil\n'
             'if (PROJECT / "ddp_diagnose.json").exists():\n'
             '    shutil.copy(PROJECT / "ddp_diagnose.json", "/kaggle/working/ddp_diagnose.json")\n'
-            'r2 = subprocess.run(["python", "-m", "pytest", "-q", "tests/test_distributed.py"], cwd=PROJECT)\n'
-            'print("diagnose rc", r.returncode, "pytest test_distributed rc", r2.returncode)\n'
-            'assert r.returncode == 0, r.returncode\n')
+            'r2 = subprocess.run(["python", "-m", "pytest", "-q", "-rs", "-p", "no:warnings", "tests"], cwd=PROJECT)\n'
+            'print("diagnose rc", r.returncode, "pytest (all tests incl. Linux Gloo DDP) rc", r2.returncode)\n'
+            'assert r.returncode == 0 and r2.returncode == 0, (r.returncode, r2.returncode)\n')
         nb["cells"] = [nb["cells"][0], dict(nb["cells"][1], source=clone.splitlines(keepends=True))]
     if mode == "smoke":
         nb["cells"][2]["source"] = [
