@@ -44,6 +44,85 @@ class ZipformerCTC(nn.Module):
         return self.ctc_output(x.transpose(0, 1)).float().log_softmax(-1), lengths
 
 
+class W2vBertCTC(nn.Module):
+    """facebook/w2v-bert-2.0 (MIT) + randomly initialised adapter and CTC head over our 37-token vocabulary.
+
+    Same interface as ZipformerCTC: forward(features[B,T,160], lengths) -> (log_probs[B,T',V] fp32, out_lengths).
+    The CTC blank is OUR tokenizer's blank id (pad_token_id), not upstream 0.
+    """
+
+    HF_OVERRIDES = ("add_adapter", "num_adapter_layers", "layerdrop", "hidden_dropout", "activation_dropout",
+                    "attention_dropout", "feat_proj_dropout", "final_dropout", "mask_time_prob",
+                    "mask_time_length", "mask_time_min_masks", "mask_feature_prob", "mask_feature_length")
+
+    def __init__(self, cfg, vocab_size, blank_id, hf_config=None):
+        super().__init__()
+        from transformers import Wav2Vec2BertConfig, Wav2Vec2BertForCTC
+        self.config = cfg
+        if hf_config is not None:  # inference / tests: architecture only, weights come from a state_dict
+            self.net = Wav2Vec2BertForCTC(Wav2Vec2BertConfig.from_dict(dict(hf_config)))
+        else:
+            overrides = {k: cfg[k] for k in self.HF_OVERRIDES if k in cfg}
+            overrides.update(vocab_size=vocab_size, pad_token_id=blank_id, ctc_loss_reduction="mean",
+                             ctc_zero_infinity=True, apply_spec_augment=bool(cfg["apply_spec_augment"]))
+            if cfg.get("pretrained"):
+                self.net, info = Wav2Vec2BertForCTC.from_pretrained(
+                    cfg["pretrained"], revision=cfg["revision"], output_loading_info=True, **overrides)
+                # Only the new adapter and CTC head may be freshly initialised; anything else = silent failure.
+                fresh = [k for k in info["missing_keys"] if not k.startswith(("lm_head.", "wav2vec2_bert.adapter."))]
+                if fresh or info.get("mismatched_keys"):
+                    raise RuntimeError(f"Pretrained encoder weights not loaded: {fresh[:5]} {info.get('mismatched_keys')}")
+                self.loading_info = {k: sorted(map(str, v))[:50] for k, v in info.items()}
+            else:
+                base = dict(cfg.get("hf_architecture") or {})
+                base.update(overrides)
+                self.net = Wav2Vec2BertForCTC(Wav2Vec2BertConfig(**base))
+        hc = self.net.config
+        if hc.vocab_size != vocab_size or hc.pad_token_id != blank_id:
+            raise ValueError("CTC head size / blank id differ from the tokenizer")
+        if hf_config is None and hc.apply_spec_augment != bool(cfg["apply_spec_augment"]):
+            raise ValueError("apply_spec_augment override was not applied")
+        if self.net.wav2vec2_bert.adapter is not None:
+            # HF applies `layerdrop` to the adapter layer too: a skipped stride-2 adapter silently doubles the
+            # output length while CTC lengths still assume downsampling. Never drop the adapter.
+            self.net.wav2vec2_bert.adapter.layerdrop = 0.0
+        if cfg.get("gradient_checkpointing"):
+            self.net.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    def hf_config(self):
+        return self.net.config.to_dict()
+
+    def set_step(self, step):  # interface parity with ZipformerCTC (no scheduled modules)
+        pass
+
+    def output_lengths(self, feature_lengths):
+        c = self.net.config
+        lengths = torch.as_tensor(feature_lengths).long()
+        if c.add_adapter:
+            pad = c.adapter_kernel_size // 2
+            for _ in range(c.num_adapter_layers):
+                lengths = torch.div(lengths + 2 * pad - c.adapter_kernel_size, c.adapter_stride,
+                                    rounding_mode="floor") + 1
+        return lengths
+
+    def forward(self, features, lengths):
+        mask = (torch.arange(features.size(1), device=features.device)[None, :] < lengths[:, None]).long()
+        logits = self.net(input_features=features, attention_mask=mask).logits
+        out_lengths = self.output_lengths(lengths)
+        if logits.size(1) != int(self.output_lengths(torch.tensor([features.size(1)]))[0]):
+            raise RuntimeError("Model output length differs from the CTC length formula")
+        return logits.float().log_softmax(-1), out_lengths
+
+
+def build_model(cfg, tokenizer, feature_dim=None, hf_config=None):
+    kind = cfg["type"]
+    if kind == "zipformer_ctc":
+        return ZipformerCTC(cfg, len(tokenizer), feature_dim)
+    if kind == "w2v_bert_ctc":
+        return W2vBertCTC(cfg, len(tokenizer), tokenizer.blank_id, hf_config=hf_config)
+    raise ValueError(f"Unknown model.type {kind!r}")
+
+
 def transient_state(model):
     """icefall adaptive state NOT in state_dict: Whiten.prob (switched min/max during backward)
     and Balancer.mem_cutoff (CUDA memory estimator). Saved per rank for faithful resume."""
@@ -76,9 +155,12 @@ def output_lengths(feature_lengths):
     return (((feature_lengths - 7) // 2) + 1) // 2
 
 
-def ctc_losses(log_probs, lengths, batch, blank_id):
+ZipformerCTC.output_lengths = staticmethod(output_lengths)
+
+
+def ctc_losses(log_probs, lengths, batch, blank_id, length_fn=output_lengths):
     # Prefer host-side lengths derived from feature lengths; avoids a device sync per microbatch.
-    lengths = output_lengths(batch["feature_lengths"]) if "feature_lengths" in batch else lengths.cpu()
+    lengths = length_fn(batch["feature_lengths"]) if "feature_lengths" in batch else lengths.cpu()
     feasible = lengths >= batch["minimum_lengths"]
     if not bool(feasible.all()):
         raise ValueError("CTC-infeasible targets escaped preflight")

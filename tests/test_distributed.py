@@ -48,3 +48,39 @@ def test_two_rank_training_resume(tmp_path):
     metrics = json.loads((run/"predictions/latest/metrics.json").read_text())
     assert metrics["all"]["utterances"] == 4
     assert json.loads((run/"manifest.json").read_text())["batching"]["nominal_audio_seconds_per_step"] == 4.0
+
+
+@pytest.mark.parametrize("optimizer_zero", [True, False])
+def test_two_rank_w2vbert_zero_checkpointing_resume(tmp_path, optimizer_zero):
+    """proposal04 path under DDP: ZeRO-sharded AdamW (or plain), gradient checkpointing, encoder layerdrop
+    (unused parameters differ per rank), exact resume from a step-1 file."""
+    pytest.importorskip("transformers")
+    if os.name == "nt":
+        try:
+            torch.distributed.ProcessGroupGloo.create_device(hostname="127.0.0.1")
+        except RuntimeError as exc:
+            pytest.skip(f"This Windows torch build cannot create a Gloo device: {exc}")
+    from tests.test_w2vbert import tiny_config
+    base = tiny_config(gradient_checkpointing=True, layerdrop=0.5)
+    base["data"]["sources"] = None
+    base["training"]["scheduler"]["total_steps"] = 4
+    base["training"]["optimizer"]["zero"] = optimizer_zero
+    base["tracking"]["wandb"] = False
+    cfg, path = fixture_config(tmp_path, base)
+    cfg["training"].update(num_devices=2, max_duration_per_gpu=1.0, gradient_accumulation=2,
+                           max_epochs=2, max_steps=2)
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    env = dict(os.environ)
+    for k in ("FONGBE_RESUME", "FONGBE_AUDIO_ROOT", "FONGBE_OUTPUT_ROOT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
+        env.pop(k, None)
+    env["PYTHONWARNINGS"] = "ignore::FutureWarning"
+    proc = subprocess.run([sys.executable, "-m", "tests.ddp_runner", str(path), str(tmp_path)],
+                          capture_output=True, text=True, timeout=600, env=env)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-6000:]
+    run = Path(cfg["paths"]["output_root"])/cfg["run_name"]
+    full = torch.load(tmp_path/"full.pt", weights_only=False, map_location="cpu")
+    resumed = torch.load(run/"checkpoints/last.pt", weights_only=False, map_location="cpu")
+    assert resumed["state"]["step"] == 2 and len(resumed["rank_states"]) == 2
+    assert len(resumed["optimizer"]["state"]) > 0  # consolidated (ZeRO) or full optimizer state on rank 0
+    for key in full["model"]:
+        assert torch.equal(full["model"][key], resumed["model"][key]), key

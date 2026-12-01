@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Usage: bash bash/setup.sh [training config]  (default proposal01)
+CONFIG="${1:-data/configs/training/proposal01.yaml}"
 # Keep Kaggle's matched CUDA torch/torchaudio rather than install CPU wheels.
 python - <<'PY'
 import torch, torchaudio
@@ -15,6 +17,13 @@ for i in range(2):
     print("GPU", i, torch.cuda.get_device_name(i))
 PY
 python -m pip install --quiet -r requirements.txt
-python -m pytest -q tests
-python -m torch.distributed.run --standalone --nproc_per_node=2 --max_restarts=0 \
-  -m src.smoke --config data/configs/training/proposal01.yaml
+MODEL_TYPE=$(python -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['model']['type'])" "$CONFIG")
+if [ "$MODEL_TYPE" = "w2v_bert_ctc" ]; then
+  python -m pip install --quiet -r requirements-w2v.txt
+  python -c "import transformers, wandb; print('transformers', transformers.__version__, 'wandb', wandb.__version__)"
+fi
+python -m pytest -q -p no:warnings tests
+if [ "$MODEL_TYPE" = "zipformer_ctc" ]; then
+  python -m torch.distributed.run --standalone --nproc_per_node=2 --max_restarts=0 \
+    -m src.smoke --config "$CONFIG"
+fi

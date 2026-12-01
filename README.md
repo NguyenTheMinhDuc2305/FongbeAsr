@@ -1,4 +1,26 @@
-# Fongbe ASR — Proposal 01
+# Fongbe ASR
+
+## Proposal 04 — w2v-BERT 2.0 CTC fine-tuning (current)
+
+`facebook/w2v-bert-2.0` (MIT, pinned revision `da985ba0987f70aaeb84a80f2851cfac8c697a7b`) + new adapter (25 Hz)
++ CTC head on the same 37-token NFD vocabulary, split and official metric as proposal01 (scores comparable).
+
+- Configs: `data/configs/training/proposal04_{a2,a1,smoke}.yaml`; scripts `bash/experiments/proposal04_*.sh`.
+- A2 = reliable + religious + uncertain (labels as given), A1 = reliable + religious; both 10,367 AdamW updates
+  (peak lr 5e-5, 8 % warm-up, linear decay), ZeRO-sharded Adam states, gradient checkpointing, FP16,
+  ≤120 s padded audio per GPU microbatch × 2 accumulation × 2 GPUs (~458 s audio per update), utterances > 20 s dropped.
+- Frontend = `SeamlessM4TFeatureExtractor` (`src/features.py`, torchaudio re-implementation tested against it).
+- `python -m src.train --config <cfg> --plan` prints the data filter and planned steps without audio.
+- Kaggle (2×T4, audio from the private MinIO mirror via local presigned URLs):
+  `python -m ops.kaggle_run submit --mode train --experiment proposal04_a2 --slug fongbe-p04-a2-s1 --audio-source minio`
+  A fresh A2 session runs the GPU smoke (`src/smoke_w2v.py`, gates: no OOM on worst-first batches, finite and
+  decreasing loss, resume equality, pretrained weights loaded) and starts A2 only if it passes.
+- W&B project `frugal-tonal-asr-challenge-for-fongbe` (online if the notebook has a `WANDB_API_KEY` secret,
+  else offline files in `<run>/wandb` → `wandb sync`). Aggregate metrics/charts only, never audio or transcripts.
+- Outputs per session: `best/model.pt` (fp16 export), `snapshots/step*.pt` (last 5 evals), `checkpoints/last.pt`
+  (fp32 + AdamW, resume only), logs, charts (loss, metrics, tone confusion), `predictions/latest/{metrics,details}.json`.
+
+## Proposal 01 (Zipformer-S, from scratch; finished: 0.2051 official on validation)
 
 Zipformer-S **CTC**, trained from scratch on all provided label sources with equal
 per-utterance loss weight. No external LM, relabeling or pseudo-labeling.

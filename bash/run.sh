@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# Edit/select the experiment here BEFORE launching the Kaggle notebook.
-bash bash/experiments/proposal01.sh
+# Usage: bash bash/run.sh [experiment]   (default proposal01; see bash/experiments/*.sh)
+EXPERIMENT="${1:-proposal01}"
+bash "bash/experiments/${EXPERIMENT}.sh"

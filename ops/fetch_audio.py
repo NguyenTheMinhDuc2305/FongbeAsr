@@ -127,8 +127,12 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     cfg = yaml.safe_load((project / a.config).read_text(encoding="utf-8"))
     rows = []
+    sources = cfg["data"].get("sources")  # e.g. proposal04 A1 trains on reliable + religious only
     for key in ("train_csv", "valid_general_csv", "valid_religious_csv"):
-        rows += read_rows(project / cfg["data"][key])
+        part = read_rows(project / cfg["data"][key])
+        if key == "train_csv" and sources:
+            part = [r for r in part if r.get("source") in sources]
+        rows += part
     if a.include_test:
         rows += read_rows(project / cfg["data"]["test_csv"])
     needed = {r["audio_path"] for r in rows}

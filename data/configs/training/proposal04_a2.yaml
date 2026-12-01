@@ -1,0 +1,99 @@
+# Proposal 04, run A2: w2v-BERT 2.0 (MIT) full CTC fine-tuning on reliable + religious + uncertain (labels as given).
+# Plan: .pi/competition/handoff/r1.plan.md (local). Same split / tokenizer as proposal01 -> scores comparable to 0.2051.
+run_name: p04_w2vbert_ctc_char37_a2_alllabels_2t4_s42_w2vbert_v1
+paths:
+  audio_root: /kaggle/temp/fongbe
+  output_root: /kaggle/working/outputs
+download:
+  source: minio_presigned  # ops.kaggle_run submit --audio-source minio (credentials stay local)
+  include_test: false
+tokenizer: data/tokenizers/fon_char_nfd_v1
+data:
+  manifest: data/splits/all_labels_valspk_jdg_v1/manifest.json
+  train_csv: data/splits/all_labels_valspk_jdg_v1/train.csv
+  valid_general_csv: data/splits/all_labels_valspk_jdg_v1/valid_general.csv
+  valid_religious_csv: data/splits/all_labels_valspk_jdg_v1/valid_religious.csv
+  test_csv: data/Test.csv
+  max_train_seconds: 30        # the saved split's filter (unchanged)
+  drop_longer_than: 20         # allowed DROP option: no waveform cutting with full labels (856 rows, 5.5 h)
+  sources: [reliable, religious, uncertain]
+features:
+  type: w2vbert                # SeamlessM4TFeatureExtractor semantics -> [T/2, 160]
+  implementation: hf           # the HF extractor itself in the dataloader workers
+  sample_rate: 16000
+model:
+  type: w2v_bert_ctc
+  pretrained: facebook/w2v-bert-2.0
+  revision: da985ba0987f70aaeb84a80f2851cfac8c697a7b   # pinned HF commit (2026-12-01)
+  add_adapter: true
+  num_adapter_layers: 1
+  adapter_kernel_size: 3
+  adapter_stride: 2            # 25 Hz CTC frames; median 2.6 frames per required CTC frame on train
+  layerdrop: 0.05              # encoder only (adapter layerdrop forced to 0 in code)
+  hidden_dropout: 0.05
+  activation_dropout: 0.05
+  attention_dropout: 0.05
+  feat_proj_dropout: 0.0
+  final_dropout: 0.1
+  apply_spec_augment: true     # upstream config has false: masking must be enabled explicitly
+  mask_time_prob: 0.05
+  mask_time_length: 10
+  mask_time_min_masks: 2
+  mask_feature_prob: 0.0
+  gradient_checkpointing: true
+augmentation:
+  type: none                   # model-internal time masking only (no fbank SpecAugment)
+training:
+  seed: 42
+  device: cuda
+  num_devices: 2
+  precision: fp16
+  amp_init_scale: 65536.0
+  amp_icefall_scale_policy: false
+  max_grad_norm: 1.0
+  max_duration_per_gpu: 120    # padded audio seconds per microbatch per GPU
+  max_utterances_per_batch: 64
+  ref_duration: 600            # unused by w2v-BERT (Zipformer schedule factor only)
+  gradient_accumulation: 2     # <= 480 s nominal (~420 s actual) audio per optimizer step
+  bucket_size: 4096
+  num_workers: 3               # per rank; HF fbank ~25 ms per 10 s utterance
+  cpu_threads: 1
+  max_epochs: 4
+  max_steps: 10367             # = scheduler.total_steps = 4 epochs (python -m src.train --config ... --plan)
+  session_hours: 11.0          # cap; on Kaggle the notebook deadline (FONGBE_DEADLINE_UNIX) pauses earlier
+  log_every: 25
+  save_every: 200
+  eval_every: 1300             # ~0.5 epoch (2,592 steps per epoch)
+  evaluate_each_epoch: true
+  optimizer:
+    name: AdamW
+    zero: true                 # ZeroRedundancyOptimizer: Adam states sharded over the 2 GPUs
+    lr: 0.00005
+    betas: [0.9, 0.98]
+    eps: 0.00000001
+    weight_decay: 0.01         # not on biases / norms / 1-D tensors
+  scheduler:
+    name: linear_warmup_decay
+    warmup_fraction: 0.08
+    total_steps: 10367         # A1 uses the same number of optimizer steps
+checkpointing:
+  export_dtype: fp16           # best/ and snapshots/ inference exports (1.2 GB each)
+  embed_best_in_resume: false  # last.pt = fp32 model + optimizer only; best/ restored from the resumed output
+  keep_snapshots: 5            # last 5 eval-time snapshots for averaging (proposal08)
+  snapshot_min_free_gb: 8
+evaluation:
+  batch_size: 8
+  sort_by_duration: true
+  num_workers: 2
+  decoder: greedy
+  primary_metric: all_leaderboard_score
+tracking:
+  wandb: true
+  project: frugal-tonal-asr-challenge-for-fongbe
+  run_name: r1-p04-kaggle-a2
+  proposal: "04"
+  round: 1
+  location: kaggle
+  tags: [proposal-04, round-1, kaggle, a2]
+resume:
+  checkpoint: null

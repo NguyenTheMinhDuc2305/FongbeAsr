@@ -105,9 +105,11 @@ def assert_ranks_synchronized(model, context, where):
                            f"first tensor {names[first]}")
 
 
-def optimizer_step(model, optimizer, scaler, context):
+def optimizer_step(model, optimizer, scaler, context, max_grad_norm=None):
     """One host sync per update. If ANY rank has a nonfinite gradient, every rank skips and
-    GradScaler backs off normally (growth tracker reset), keeping replicas identical."""
+    GradScaler backs off normally (growth tracker reset), keeping replicas identical.
+    Optional global-norm clipping after unscaling (gradients are already all-reduced, so every rank
+    computes the same norm; also valid for ZeRO, whose ranks all hold full gradients)."""
     scaler.unscale_(optimizer)
     if scaler.is_enabled():
         # unscale_ already ran a fused nonfinite check; reuse it instead of per-tensor kernels.
@@ -125,6 +127,12 @@ def optimizer_step(model, optimizer, scaler, context):
         scaler.step(optimizer)  # skipped because found_inf > 0
         scaler.update()
         return False
+    if max_grad_norm:
+        norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.grad is not None], max_grad_norm)
+        optimizer_step.last_grad_norm = norm
     scaler.step(optimizer)
     scaler.update()
     return True
+
+
+optimizer_step.last_grad_norm = None

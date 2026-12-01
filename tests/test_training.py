@@ -14,8 +14,8 @@ from src.tokenizer import CharacterTokenizer
 from tests.test_model import small_config
 
 
-def fixture_config(tmp_path):
-    cfg = small_config()
+def fixture_config(tmp_path, base=None):
+    cfg = small_config() if base is None else base
     root = tmp_path / "audio_root"
     root.mkdir()
     source_tok = CharacterTokenizer(Path("data/tokenizers/fon_char_nfd_v1"))

@@ -18,8 +18,9 @@ def project_path(path):
 def load_config(path):
     with open(project_path(path), encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
-    if cfg["model"]["type"] != "zipformer_ctc":
-        raise ValueError("Only zipformer_ctc is implemented; do not silently substitute models")
+    kind = cfg["model"]["type"]
+    if kind not in ("zipformer_ctc", "w2v_bert_ctc"):
+        raise ValueError("Only zipformer_ctc and w2v_bert_ctc are implemented; do not silently substitute models")
     for key in ("num_devices", "gradient_accumulation", "max_utterances_per_batch", "bucket_size",
                 "max_epochs", "log_every", "save_every", "eval_every"):
         if cfg["training"][key] < 1:
@@ -38,6 +39,16 @@ def load_config(path):
         raise ValueError("Only greedy CTC decoding is implemented")
     if cfg["evaluation"]["primary_metric"] not in ("all_syllable_wer", "all_leaderboard_score"):
         raise ValueError("primary_metric must be all_syllable_wer or all_leaderboard_score (official)")
+    if kind == "w2v_bert_ctc":
+        if cfg["features"].get("type") != "w2vbert" or cfg["features"]["sample_rate"] != 16000:
+            raise ValueError("w2v_bert_ctc requires features.type=w2vbert at 16 kHz")
+        if cfg["training"]["optimizer"]["name"] not in ("AdamW", "AdamW8bit"):
+            raise ValueError("w2v_bert_ctc is trained with AdamW / AdamW8bit")
+        if cfg["model"].get("pretrained") and not cfg["model"].get("revision"):
+            raise ValueError("Pin model.revision (HF commit hash) for the pretrained encoder")
+        if not cfg["model"]["apply_spec_augment"] and cfg["model"].get("mask_time_prob", 0) > 0:
+            raise ValueError("mask_time_prob > 0 has no effect unless apply_spec_augment is true")
+        return cfg
     if cfg["features"]["sample_rate"] != 16000 or not cfg["features"]["snip_edges"] or cfg["features"]["dither"] != 0:
         raise ValueError("P01 requires deterministic 16kHz fbank: snip_edges=true, dither=0")
     if cfg["model"]["causal"] or cfg["model"]["output_downsampling_factor"] != 2:
@@ -94,7 +105,7 @@ def run_dir(cfg):
 def identity(cfg):
     # Runtime roots, resume path and download source do not change the experiment: data identity
     # is enforced by split CSV hashes, archive SHA256 and the preflight effective-ID hash.
-    core = {k: v for k, v in cfg.items() if k not in ("paths", "resume", "download")}
+    core = {k: v for k, v in cfg.items() if k not in ("paths", "resume", "download", "tracking")}
     paths = [cfg["tokenizer"] + "/tokenizer.json", cfg["data"]["manifest"]]
     paths += [cfg["data"][k] for k in ("train_csv", "valid_general_csv", "valid_religious_csv")]
     paths += ["data/normalize.py", "data/syllabify.py", "data/score.py"]

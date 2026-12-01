@@ -1,7 +1,9 @@
 """WAV -> deterministic Kaldi-compatible 80-bin fbank; train augmentation stays in main process."""
+import functools
 import math
 import random
 from pathlib import Path
+import numpy as np
 import soundfile as sf
 import torch
 import torchaudio
@@ -11,7 +13,20 @@ from tqdm import tqdm
 from src.common import atomic_json, json_hash
 
 
-def output_frames(n_samples, feature_cfg):
+def feature_type(feature_cfg):
+    return feature_cfg.get("type", "kaldi_fbank")
+
+
+def output_frames(n_samples, feature_cfg, model_cfg=None):
+    """Encoder output frames for CTC feasibility (host-side, no model needed)."""
+    if feature_type(feature_cfg) == "w2vbert":
+        from src.features import stacked_frames
+        frames = stacked_frames(n_samples)
+        if model_cfg is not None and model_cfg.get("add_adapter"):
+            kernel, stride = model_cfg.get("adapter_kernel_size", 3), model_cfg.get("adapter_stride", 2)
+            for _ in range(model_cfg.get("num_adapter_layers", 1)):
+                frames = (frames + 2 * (kernel // 2) - kernel) // stride + 1
+        return max(0, frames)
     sr = feature_cfg["sample_rate"]
     window = round(feature_cfg["frame_length"] * sr / 1000)
     shift = round(feature_cfg["frame_shift"] * sr / 1000)
@@ -19,7 +34,7 @@ def output_frames(n_samples, feature_cfg):
     return max(0, (((frames - 7) // 2) + 1) // 2)
 
 
-def preflight(rows, root, tokenizer, features, training, report):
+def preflight(rows, root, tokenizer, features, training, report, model_cfg=None):
     kept, rejected = [], []
     seen = set()
     for row in tqdm(rows, desc="Audio preflight", leave=False):
@@ -37,7 +52,7 @@ def preflight(rows, root, tokenizer, features, training, report):
         labels = tokenizer.encode(row["transcription"])
         if not labels:
             raise ValueError(f"Empty target: {row['id']}")
-        feasible = output_frames(info.frames, features) >= tokenizer.minimum_ctc_frames(labels)
+        feasible = output_frames(info.frames, features, model_cfg) >= tokenizer.minimum_ctc_frames(labels)
         if training and not feasible:
             rejected.append({"id": row["id"], "reason": "ctc_infeasible"})
         else:
@@ -54,6 +69,11 @@ def load_features(path, cfg):
     wave, sr = sf.read(path, dtype="float32", always_2d=True)
     if sr != cfg["sample_rate"] or wave.shape[1] != 1:
         raise ValueError(f"Expected mono {cfg['sample_rate']}Hz audio: {path}")
+    if feature_type(cfg) == "w2vbert":
+        from src.features import w2vbert_features
+        if not np.isfinite(wave).all() or wave.shape[0] < 2 * 400:
+            raise ValueError(f"Invalid or too short waveform: {path}")
+        return w2vbert_features(wave[:, 0], cfg.get("implementation", "hf"))
     x = torch.from_numpy(wave[:, 0].copy()).unsqueeze(0) * 32768.0
     if not torch.isfinite(x).all() or x.shape[1] < int(sr * cfg["frame_length"] / 1000):
         raise ValueError(f"Invalid or too short waveform: {path}")
@@ -68,6 +88,8 @@ def load_features(path, cfg):
 class SpeechDataset(Dataset):
     def __init__(self, rows, root, tokenizer, features):
         self.rows, self.root, self.tokenizer, self.features = rows, Path(root), tokenizer, features
+        # Padded frames are masked (w2v-BERT attention mask) or use the log-floor (fbank, as before).
+        self.pad_value = 0.0 if feature_type(features) == "w2vbert" else math.log(1e-10)
 
     def __len__(self):
         return len(self.rows)
@@ -80,13 +102,13 @@ class SpeechDataset(Dataset):
                 "labels": torch.tensor(labels, dtype=torch.long)}
 
 
-def collate(items):
+def collate(items, pad_value=math.log(1e-10)):
     feats = [x["features"] for x in items]
     labels = [x["labels"] for x in items]
     return {
         "ids": [x["id"] for x in items],
         "references": [x["reference"] for x in items],
-        "features": pad_sequence(feats, batch_first=True, padding_value=math.log(1e-10)),
+        "features": pad_sequence(feats, batch_first=True, padding_value=pad_value),
         "feature_lengths": torch.tensor([len(x) for x in feats], dtype=torch.long),
         "labels": torch.cat(labels),
         "label_lengths": torch.tensor([len(x) for x in labels], dtype=torch.long),
@@ -135,7 +157,8 @@ def worker_init(_):
 def make_loader(dataset, batches, workers, seed):
     # Separate generator prevents worker creation consuming model's RNG at resume.
     generator = torch.Generator().manual_seed(seed)
-    return DataLoader(dataset, batch_sampler=batches, collate_fn=collate,
+    pad_value = getattr(dataset, "pad_value", math.log(1e-10))
+    return DataLoader(dataset, batch_sampler=batches, collate_fn=functools.partial(collate, pad_value=pad_value),
                       num_workers=workers, worker_init_fn=worker_init,
                       generator=generator, pin_memory=torch.cuda.is_available(),
                       **({"multiprocessing_context": "spawn", "prefetch_factor": 2} if workers else {}))

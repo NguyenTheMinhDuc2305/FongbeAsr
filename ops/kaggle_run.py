@@ -22,6 +22,14 @@ NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" el
 CONFIG = "data/configs/training/proposal01.yaml"
 
 
+def experiment_config(experiment):
+    """bash/experiments/<experiment>.sh trains data/configs/training/<experiment>.yaml."""
+    path = f"data/configs/training/{experiment}.yaml"
+    if not (ROOT / path).is_file() or not (ROOT / f"bash/experiments/{experiment}.sh").is_file():
+        raise RuntimeError(f"Unknown experiment {experiment!r}: need {path} and bash/experiments/{experiment}.sh")
+    return path
+
+
 GMT7 = timezone(timedelta(hours=7))  # user-facing times (docs, logs) are reported in GMT+7
 
 
@@ -74,9 +82,15 @@ def record_progress(job):
          f"- Resume from: {job.get('resume_from') or 'fresh run'}")
 
 
-def submit(mode, slug, resume_from=None, commit=None, audio_source="hf"):
+def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experiment=None):
     api = api_client()
-    cfg = load_config(CONFIG)
+    if resume_from and not experiment:
+        previous = ROOT / ".cache/kaggle" / resume_from.split("/")[-1] / "job.json"
+        if previous.exists():
+            experiment = json.loads(previous.read_text(encoding="utf-8")).get("experiment")
+    experiment = experiment or "proposal01"
+    config_path = experiment_config(experiment)
+    cfg = load_config(config_path)
     dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True, **NO_WINDOW)
     if dirty.strip():
         raise RuntimeError("Commit/push the intended changes before submitting; working tree is dirty")
@@ -125,6 +139,7 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf"):
     for cell in nb["cells"]:
         if cell["cell_type"] == "code":
             text = "".join(cell["source"]).replace('GIT_REF = "main"', f'GIT_REF = "{commit}"')
+            text = text.replace('EXPERIMENT = "proposal01"', f'EXPERIMENT = "{experiment}"')
             if resume_from:
                 text = text.replace('RESUME_CHECKPOINT = ""', 'RESUME_CHECKPOINT = "auto"')
             if audio_manifest:
@@ -183,7 +198,7 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf"):
            "mode": mode, "commit": commit, "submitted_utc": now(), "status": "submitted",
            "state_path": str(state_path), "notebook_sha256": sha256(notebook_path),
            "version": getattr(response, "version_number", None), "resume_from": resume_from,
-           "audio_source": audio_source}
+           "audio_source": audio_source, "experiment": experiment, "config": config_path}
     atomic_json(state_path, job)
     record_progress(job)
     print(json.dumps(job, indent=2))
@@ -269,7 +284,7 @@ def poll(state_path):
         note(ROOT / "docs/results.md", "kaggle-" + job["slug"],
              f"## Kaggle {job['mode']}: {job['kernel']}\n"
              f"- Time: {gmt7()}\n- Commit: {job['commit']}\n- Status: {job['status']}\n"
-             f"- Config: {CONFIG}; run hyperparameters are in resolved_config.yaml for training jobs.\n"
+             f"- Config: {job.get('config', CONFIG)}; run hyperparameters are in resolved_config.yaml for training jobs.\n"
              f"- Local outputs: {destination}\n- Details: {job['details']}\n"
              f"- {'No competition WER: this was a GPU software smoke test.' if job['mode']=='smoke' else 'See collected_summary.json and downloaded run manifest/logs.'}")
     atomic_json(state_path, job)
@@ -316,7 +331,8 @@ def next_session(job):
     if not match:
         return None, "not chaining: slug lacks -sN suffix"
     slug = f"{match.group(1)}{int(match.group(2)) + 1}"
-    return (submit("train", slug, resume_from=job["kernel"], audio_source=job.get("audio_source", "hf")),
+    return (submit("train", slug, resume_from=job["kernel"], audio_source=job.get("audio_source", "hf"),
+                   experiment=job.get("experiment")),
             f"chained {slug} from step {step} (previous status {job['status']})")
 
 
@@ -408,9 +424,10 @@ def main():
     p.add_argument("--chain-sessions", type=int, default=0,
                    help="watch/detach: auto-submit up to N continuation sessions while training is 'paused'")
     p.add_argument("--max-hours", type=float, default=24)
+    p.add_argument("--experiment", help="bash/experiments/<name>.sh (default proposal01, or the resumed job's)")
     a = p.parse_args()
     if a.action == "submit":
-        submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source)
+        submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source, a.experiment)
     elif not a.state:
         p.error("--state is required")
     elif a.action == "poll":

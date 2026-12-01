@@ -1,0 +1,5 @@
+# proposal04 (w2v-BERT 2.0 CTC). Kaggle images ship compatible versions; pip only fills gaps.
+transformers>=4.45,<5
+huggingface_hub>=0.24
+safetensors>=0.4
+wandb>=0.17

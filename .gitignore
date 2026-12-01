@@ -12,3 +12,6 @@ __pycache__/
 .env
 *.partial
 
+
+# custom-competition-package: local-only workflow files (shared docs, results, state)
+.pi/competition/

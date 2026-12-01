@@ -6,7 +6,7 @@ from tqdm import tqdm
 import yaml
 from src.common import atomic_json, load_config, project_path, read_csv, write_csv
 from src.dataset import SpeechDataset, make_loader
-from src.metrics import score_pairs
+from src.metrics import per_group_scores, score_pairs, tone_confusion
 
 
 @torch.inference_mode()
@@ -17,10 +17,14 @@ def evaluate(model, tokenizer, cfg, root, device, output_dir, distributed=None):
     world_size = distributed.world_size if distributed else 1
     def on_primary(fn):
         return distributed.primary_call(fn) if distributed else fn()
-    results, all_pairs, all_loss, all_count = {}, [], 0.0, 0
+    results, all_pairs, all_loss, all_count, details = {}, [], 0.0, 0, {}
     for name in ("general", "religious"):
         rows = read_csv(project_path(cfg["data"][f"valid_{name}_csv"]))
-        dataset = SpeechDataset(rows[rank::world_size], root, tokenizer, cfg["features"])
+        shard = rows[rank::world_size]
+        if cfg["evaluation"].get("sort_by_duration"):
+            # Padding-efficient batches; predictions are re-keyed by ID so order does not matter.
+            shard = sorted(shard, key=lambda r: float(r["duration"]))
+        dataset = SpeechDataset(shard, root, tokenizer, cfg["features"])
         size = cfg["evaluation"]["batch_size"]
         batches = [list(range(i, min(i+size, len(dataset)))) for i in range(0, len(dataset), size)]
         loader = make_loader(dataset, batches, cfg["evaluation"]["num_workers"], 0)
@@ -52,6 +56,8 @@ def evaluate(model, tokenizer, cfg, root, device, output_dir, distributed=None):
             scores = {**score_pairs(pairs), "loss": total_loss/count if count else None,
                       "loss_samples": count, "ctc_infeasible_samples": len(rows)-count}
             write_csv(output_dir / f"{name}.csv", ordered, ["id", "transcription"])
+            details[name] = {"per_speaker": per_group_scores(rows, pairs, "speaker_id"),
+                             "tone_confusion": tone_confusion(pairs)}
             return scores, pairs, total_loss, count
         scores, pairs, total_loss, count = on_primary(summarize)
         results[name] = scores
@@ -62,6 +68,8 @@ def evaluate(model, tokenizer, cfg, root, device, output_dir, distributed=None):
         results["all"] = {**score_pairs(all_pairs), "loss": all_loss/all_count if all_count else None,
                           "loss_samples": all_count}
         atomic_json(output_dir / "metrics.json", results)
+        details["all"] = {"tone_confusion": tone_confusion(all_pairs)}
+        atomic_json(output_dir / "details.json", details)  # aggregate diagnostics (no transcripts)
         return results
     return on_primary(finish)
 
@@ -75,6 +83,7 @@ if __name__ == "__main__":
     cfg = load_config(job["training_config"])
     device = torch.device(job["device"])
     model, tokenizer, features = load_inference(job["checkpoint"], device)
+    cfg["evaluation"].update(job.get("evaluation_overrides") or {})
     if cfg["features"] != features:
         raise ValueError("Evaluation feature config differs from checkpoint")
     print(evaluate(model, tokenizer, cfg, Path(job["audio_root"]), device, job["output"]))
