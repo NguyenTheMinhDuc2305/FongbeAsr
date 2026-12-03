@@ -113,7 +113,8 @@ def _train(cfg, ctx):
     if resume_path:
         # Only load trusted own full resume files (pickle); inference weights are weights_only-safe.
         # mmap: both ranks share the page cache instead of each holding a multi-GB copy in RAM.
-        saved = torch.load(resume_path, map_location="cpu", weights_only=False, mmap=True)
+        saved = torch.load(resume_path, map_location="cpu", weights_only=False,
+                           mmap=os.environ.get("FONGBE_RESUME_MMAP", "1") == "1")
         if saved.get("format") != "fongbe_resume_v3":
             raise ValueError("Need a v3 last.pt (DDP + per-rank module state); older checkpoints need a warm-start run")
         if saved["world_size"] != ctx.world_size:
@@ -204,6 +205,11 @@ def _train(cfg, ctx):
              "log_loss_sum": 0.0, "log_sample_count": 0}
     if saved:
         optimizer.load_state_dict(saved["optimizer"])
+        if os.environ.get("FONGBE_RESUME_CLONE_OPT", "0") == "1":
+            for st in optimizer.state.values():
+                for k, v in list(st.items()):
+                    if torch.is_tensor(v):
+                        st[k] = v.clone()
         scheduler.load_state_dict(saved["scheduler"])
         scaler.load_state_dict(saved["rank_states"][ctx.rank]["scaler"])
         load_transient_state(raw_model, saved["rank_states"][ctx.rank]["modules"])
