@@ -50,8 +50,8 @@ def test_two_rank_training_resume(tmp_path):
     assert json.loads((run/"manifest.json").read_text())["batching"]["nominal_audio_seconds_per_step"] == 4.0
 
 
-@pytest.mark.parametrize("optimizer_zero", [True, False])
-def test_two_rank_w2vbert_zero_checkpointing_resume(tmp_path, optimizer_zero):
+@pytest.mark.parametrize("optimizer_zero,seed", [(True, 42), (False, 42), (False, 7), (False, 123)])
+def test_two_rank_w2vbert_zero_checkpointing_resume(tmp_path, optimizer_zero, seed):
     """proposal04 path under DDP: ZeRO-sharded AdamW (or plain), gradient checkpointing, encoder layerdrop
     (unused parameters differ per rank), exact resume from a step-1 file."""
     pytest.importorskip("transformers")
@@ -65,6 +65,7 @@ def test_two_rank_w2vbert_zero_checkpointing_resume(tmp_path, optimizer_zero):
     base["data"]["sources"] = None
     base["training"]["scheduler"]["total_steps"] = 4
     base["training"]["optimizer"]["zero"] = optimizer_zero
+    base["training"]["seed"] = seed  # different layerdrop / masking draws per case
     base["tracking"]["wandb"] = False
     cfg, path = fixture_config(tmp_path, base)
     cfg["training"].update(num_devices=2, max_duration_per_gpu=1.0, gradient_accumulation=2,

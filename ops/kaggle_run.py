@@ -83,7 +83,7 @@ def record_progress(job):
          f"- Resume from: {job.get('resume_from') or 'fresh run'}")
 
 
-def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experiment=None):
+def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experiment=None, gpu_image=False):
     api = api_client()
     if resume_from and not experiment:
         previous = ROOT / ".cache/kaggle" / resume_from.split("/")[-1] / "job.json"
@@ -191,12 +191,14 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
     atomic_json(folder / "kernel-metadata.json", {
         "id": kernel, "title": slug.replace("-", " "), "code_file": "notebook.ipynb",
         "language": "python", "kernel_type": "notebook", "is_private": True,
-        "enable_gpu": mode != "diagnose", "machine_shape": None if mode == "diagnose" else "NvidiaTeslaT4",
+        # diagnose --gpu-image: CPU tests on the GPU image (its torch build differs from the CPU image's).
+        "enable_gpu": mode != "diagnose" or gpu_image,
+        "machine_shape": None if mode == "diagnose" and not gpu_image else "NvidiaTeslaT4",
         "enable_internet": True,
         "dataset_sources": [], "competition_sources": [],
         "kernel_sources": [resume_from] if resume_from else [], "model_sources": [],
     })
-    response = api.kernels_push(str(folder), acc=None if mode == "diagnose" else "NvidiaTeslaT4",
+    response = api.kernels_push(str(folder), acc=None if mode == "diagnose" and not gpu_image else "NvidiaTeslaT4",
                                 timeout="43200" if mode == "train" else "3600")
     errors = getattr(response, "error", None)
     if errors:
@@ -431,10 +433,11 @@ def main():
     p.add_argument("--chain-sessions", type=int, default=0,
                    help="watch/detach: auto-submit up to N continuation sessions while training is 'paused'")
     p.add_argument("--max-hours", type=float, default=24)
+    p.add_argument("--gpu-image", action="store_true", help="diagnose on the T4 image (same torch as training)")
     p.add_argument("--experiment", help="bash/experiments/<name>.sh (default proposal01, or the resumed job's)")
     a = p.parse_args()
     if a.action == "submit":
-        submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source, a.experiment)
+        submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source, a.experiment, a.gpu_image)
     elif not a.state:
         p.error("--state is required")
     elif a.action == "poll":
