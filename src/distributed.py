@@ -90,19 +90,47 @@ class DistributedContext:
         return t.item()
 
 
-def assert_ranks_synchronized(model, context, where):
-    """Fail fast if DDP replicas diverge (per-tensor float64 sums must match bitwise)."""
+def assert_ranks_synchronized(model, context, where, tolerance=0.0):
+    """Fail fast if DDP replicas diverge (per-tensor float64 sums must match bitwise).
+
+    tolerance > 0 (proposal04): on a mismatch, measure the largest elementwise |rank - rank0| over all
+    parameters (one broadcast of rank 0's weights). If it is <= tolerance (floating-point noise, far below one
+    AdamW update ~lr), every rank adopts rank 0's weights and the event is returned for logging; above it, raise.
+    Returns None when replicas are identical, else a dict describing the resynchronisation."""
     if context.world_size == 1:
-        return
+        return None
     with torch.no_grad():
         digest = torch.stack([p.detach().double().sum() for p in model.parameters()]).cpu()
     digests = context.gather(digest)
     bad = [r for r, d in enumerate(digests) if not torch.equal(digests[0], d)]
-    if bad:
-        names = [n for n, _ in model.named_parameters()]
-        first = int((digests[0] != digests[bad[0]]).nonzero()[0])
-        raise RuntimeError(f"DDP replicas diverged at {where}: ranks {bad} differ from rank 0, "
-                           f"first tensor {names[first]}")
+    if not bad:
+        return None
+    names = [n for n, _ in model.named_parameters()]
+    first = int((digests[0] != digests[bad[0]]).nonzero()[0])
+    grad_norms = context.gather(None if optimizer_step.last_grad_norm is None
+                                else float(optimizer_step.last_grad_norm))
+    message = (f"DDP replicas diverged at {where}: ranks {bad} differ from rank 0, first tensor {names[first]}, "
+               f"last grad norm per rank {grad_norms}")
+    if not tolerance:
+        raise RuntimeError(message)
+    worst, worst_name, differing = 0.0, None, 0
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            reference = p.detach().clone()
+            dist.broadcast(reference, src=0)
+            d = (p.detach() - reference).abs().max().to(torch.float64)
+            dist.all_reduce(d, op=dist.ReduceOp.MAX)
+            d = float(d)
+            if d > 0:
+                differing += 1
+                if d > worst:
+                    worst, worst_name = d, name
+            p.copy_(reference)  # adopt rank 0 (no-op on rank 0)
+    event = {"where": where, "max_abs_diff": worst, "tensor": worst_name, "differing_tensors": differing,
+             "grad_norms": grad_norms}
+    if worst > tolerance:
+        raise RuntimeError(message + f"; max |diff| {worst:.3g} in {worst_name} > tolerance {tolerance:.3g}")
+    return event
 
 
 def optimizer_step(model, optimizer, scaler, context, max_grad_norm=None):

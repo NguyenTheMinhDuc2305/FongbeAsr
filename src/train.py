@@ -295,13 +295,22 @@ def _train(cfg, ctx):
     loss_sum, loss_count = state["log_loss_sum"], state["log_sample_count"]
 
     last_saved = {"key": None}
+    sync_tolerance = float(tcfg.get("replica_sync_tolerance", 0.0))
+
+    def resync(where):
+        event = assert_ranks_synchronized(raw_model, ctx, where, sync_tolerance)
+        if event is not None:
+            state["replica_resyncs"] = state.get("replica_resyncs", 0) + 1
+            logging.warning("Replica resync at %s: max|diff| %.3g (%s, %s tensors), grad norms %s", where,
+                            event["max_abs_diff"], event["tensor"], event["differing_tensors"], event["grad_norms"])
+            ctx.primary_call(lambda: append_jsonl(run / "logs/replica_sync.jsonl", {"step": state["step"], **event}))
 
     def save():
         key = (state["step"], state["epoch"], state["batch_index"], state["last_eval_step"])
         if key == last_saved["key"]:  # nothing changed since the previous save (multi-GB files)
             return
         last_saved["key"] = key
-        assert_ranks_synchronized(raw_model, ctx, f"step {state['step']}")
+        resync(f"step {state['step']}")
         rank_states = ctx.gather({"rng": capture_rng(device), "scaler": scaler.state_dict(),
                                   "modules": transient_state(raw_model)})
         if is_zero(optimizer):
@@ -459,7 +468,7 @@ def _train(cfg, ctx):
                     if scale < 0.01:
                         logging.warning("Grad scale is small: %.3g", scale)
                 if state["step"] == 1:
-                    assert_ranks_synchronized(raw_model, ctx, "first optimizer step")
+                    resync("first optimizer step")
                 loss_sum += ctx.sum(update_loss.item())
                 loss_count += samples
                 if state["step"] % tcfg["log_every"] == 0:
