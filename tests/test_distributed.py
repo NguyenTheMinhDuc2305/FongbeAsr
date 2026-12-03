@@ -68,8 +68,11 @@ def test_two_rank_w2vbert_zero_checkpointing_resume(tmp_path, optimizer_zero, se
     base["training"]["seed"] = seed  # different layerdrop / masking draws per case
     base["tracking"]["wandb"] = False
     cfg, path = fixture_config(tmp_path, base)
+    # cpu_threads=1: with 2 intra-op threads, Linux CPU kernels after a resume differed by one float32 rounding
+    # step (1.5e-11, identical grad norms) between ranks on torch 2.11 (Kaggle probe r1); the strict bitwise
+    # check (replica_sync_tolerance 0) must test synchronisation, not CPU threading nondeterminism.
     cfg["training"].update(num_devices=2, max_duration_per_gpu=1.0, gradient_accumulation=2,
-                           max_epochs=2, max_steps=2)
+                           max_epochs=2, max_steps=2, cpu_threads=1, replica_sync_tolerance=0.0)
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     env = dict(os.environ)
     for k in ("FONGBE_RESUME", "FONGBE_AUDIO_ROOT", "FONGBE_OUTPUT_ROOT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
@@ -85,3 +88,19 @@ def test_two_rank_w2vbert_zero_checkpointing_resume(tmp_path, optimizer_zero, se
     assert len(resumed["optimizer"]["state"]) > 0  # consolidated (ZeRO) or full optimizer state on rank 0
     for key in full["model"]:
         assert torch.equal(full["model"][key], resumed["model"][key]), key
+
+
+def test_two_rank_resync_within_tolerance_and_raise_above(tmp_path):
+    """Gloo: rank 1 perturbed by 1e-9 is resynchronised (event logged) under tolerance 1e-6; 1e-3 raises."""
+    if os.name == "nt":
+        try:
+            torch.distributed.ProcessGroupGloo.create_device(hostname="127.0.0.1")
+        except RuntimeError as exc:
+            pytest.skip(f"This Windows torch build cannot create a Gloo device: {exc}")
+    env = {k: v for k, v in os.environ.items() if k not in ("WORLD_SIZE", "RANK", "LOCAL_RANK")}
+    proc = subprocess.run([sys.executable, "-m", "tests.resync_runner", str(tmp_path)],
+                          capture_output=True, text=True, timeout=300, env=env)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    result = json.loads((tmp_path / "resync.json").read_text())
+    assert result["small"]["max_abs_diff"] > 0 and result["small_synced"] is True
+    assert result["large_raised"] is True

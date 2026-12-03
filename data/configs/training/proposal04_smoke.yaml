@@ -51,6 +51,9 @@ training:
   amp_init_scale: 65536.0
   amp_icefall_scale_policy: false
   max_grad_norm: 1.0
+  # Replica check at every save: rank differences <= 1e-6 (float noise, ~50x below one AdamW update at
+  # lr 5e-5) are logged to logs/replica_sync.jsonl and resolved by adopting rank 0; larger ones raise.
+  replica_sync_tolerance: 0.000001
   max_duration_per_gpu: 120    # padded audio seconds per microbatch per GPU
   max_utterances_per_batch: 64
   ref_duration: 600            # unused by w2v-BERT (Zipformer schedule factor only)
