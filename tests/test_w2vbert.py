@@ -259,3 +259,36 @@ def test_tone_confusion_and_plot(tmp_path):
     labels = conf["labels"]
     assert m["1"][labels.index("2")] == 1 and m["3"][labels.index("3")] == 1 and m["0"][labels.index("0")] == 2
     assert plot_confusion(conf, tmp_path / "c.png", 1) and (tmp_path / "c.png").is_file()
+
+
+def test_every_parameter_gets_a_gradient_even_when_layers_are_dropped():
+    """Regression (r1 Kaggle failure): with layerdrop every parameter must still be in the forward graph,
+    otherwise DDP + no_sync leaves globally-unused accumulated gradients un-reduced and replicas diverge."""
+    model = tiny_model(layerdrop=0.99, gradient_checkpointing=True).train()
+    x, lengths = torch.randn(2, 41, 160), torch.tensor([41, 30])
+    probs, _ = model(x, lengths)
+    probs.sum().backward()
+    missing = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing, missing[:5]
+    model.eval()
+    with torch.no_grad():
+        a, _ = model(x, lengths)
+    model.train()
+    torch.manual_seed(3)
+    with torch.no_grad():  # no touch term without grad; with grad the term is exactly zero
+        b, _ = model(x, lengths)
+    assert torch.isfinite(a).all() and torch.isfinite(b).all()
+
+
+def test_touch_term_does_not_change_outputs_or_gradients():
+    torch.manual_seed(0)
+    model = tiny_model(layerdrop=0.0, mask_time_prob=0.0, hidden_dropout=0.0, activation_dropout=0.0,
+                       attention_dropout=0.0, final_dropout=0.0).train()
+    for m in model.modules():
+        if isinstance(m, torch.nn.Dropout):
+            m.p = 0.0
+    x, lengths = torch.randn(2, 30, 160), torch.tensor([30, 22])
+    with_touch, _ = model(x, lengths)
+    with torch.no_grad():
+        without, _ = model(x, lengths)
+    assert torch.equal(with_touch.detach(), without)

@@ -108,6 +108,14 @@ class W2vBertCTC(nn.Module):
     def forward(self, features, lengths):
         mask = (torch.arange(features.size(1), device=features.device)[None, :] < lengths[:, None]).long()
         logits = self.net(input_features=features, attention_mask=mask).logits
+        if self.training and torch.is_grad_enabled():
+            # Layerdrop skips different layers per rank/microbatch. With gradient accumulation (DDP no_sync), a
+            # layer used locally in an earlier microbatch but dropped on ALL ranks in the synchronising one is
+            # "globally unused" for DDP: its accumulated gradient is never all-reduced, replicas diverge (and the
+            # global-norm clip factor differs per rank). A zero-weighted touch of every parameter makes each
+            # parameter part of every forward graph, so DDP always all-reduces every gradient.
+            touch = sum(p.reshape(-1)[0] for p in self.parameters() if p.requires_grad)
+            logits = logits + (touch * 0.0).to(logits.dtype)
         out_lengths = self.output_lengths(lengths)
         if logits.size(1) != int(self.output_lengths(torch.tensor([features.size(1)]))[0]):
             raise RuntimeError("Model output length differs from the CTC length formula")
