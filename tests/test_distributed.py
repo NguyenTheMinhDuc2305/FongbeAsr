@@ -85,7 +85,13 @@ def test_two_rank_w2vbert_zero_checkpointing_resume(tmp_path, optimizer_zero, se
     full = torch.load(tmp_path/"full.pt", weights_only=False, map_location="cpu")
     resumed = torch.load(run/"checkpoints/last.pt", weights_only=False, map_location="cpu")
     assert resumed["state"]["step"] == 2 and len(resumed["rank_states"]) == 2
-    assert len(resumed["optimizer"]["state"]) > 0  # consolidated (ZeRO) or full optimizer state on rank 0
+    if optimizer_zero:
+        assert resumed.get("optimizer_sharded") is True and resumed["optimizer"] is None
+        for r in range(2):
+            shard = torch.load(run / f"checkpoints/last.optim_rank{r}.pt", weights_only=False, map_location="cpu")
+            assert len(shard["state"]) > 0
+    else:
+        assert len(resumed["optimizer"]["state"]) > 0  # full optimizer state on rank 0
     for key in full["model"]:
         assert torch.equal(full["model"][key], resumed["model"][key]), key
 
