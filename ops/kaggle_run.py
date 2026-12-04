@@ -127,6 +127,59 @@ def sync_secrets_dataset(account=None, dataset_slug=SECRETS_DATASET_SLUG):
     return dataset_ref, account_key, username
 
 
+def cleanup(state_path=None, account=None, kernel=None, secrets_dataset=None,
+            delete_secrets=False, delete_kernel=False, force=False):
+    """Delete the private runtime secrets dataset and/or Kaggle kernel using the matching account token.
+
+    Safety: refuses to delete a running/queued kernel unless --force is set.
+    """
+    if not delete_secrets and not delete_kernel:
+        raise RuntimeError("Specify --delete-secrets, --delete-kernel, or --all")
+    job = None
+    if state_path:
+        state_path = Path(state_path)
+        job = json.loads(state_path.read_text(encoding="utf-8"))
+        account = account or job.get("account_env_key")
+        kernel = kernel or job.get("kernel")
+        secrets_dataset = secrets_dataset or job.get("secrets_dataset")
+    api, account_key, username = api_client(account)
+    results = {"account_env_key": account_key, "kaggle_username": username, "actions": []}
+
+    if delete_kernel:
+        if not kernel:
+            raise RuntimeError("No kernel specified (pass --state or --kernel owner/slug)")
+        if not force:
+            try:
+                st = normalized_status(api.kernels_status(kernel).status)
+                if st in ("running", "queued"):
+                    raise RuntimeError(f"Refusing to delete active kernel {kernel} (status={st}); pass --force to override")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+        api.kernels_delete(kernel, no_confirm=True)
+        print(f"Deleted Kaggle kernel: {kernel} (via {account_key})", flush=True)
+        results["actions"].append(f"deleted_kernel:{kernel}")
+        if job is not None:
+            job["kernel_deleted_utc"] = now()
+            job["status"] = "cleaned_up" if delete_secrets else "kernel_deleted"
+
+    if delete_secrets:
+        ds_ref = secrets_dataset or f"{username}/{SECRETS_DATASET_SLUG}"
+        owner_slug, ds_slug = ds_ref.split("/", 1) if "/" in ds_ref else (username, ds_ref)
+        api.dataset_delete(owner_slug, ds_slug, no_confirm=True)
+        print(f"Deleted private secrets dataset: {owner_slug}/{ds_slug} (via {account_key})", flush=True)
+        results["actions"].append(f"deleted_secrets:{owner_slug}/{ds_slug}")
+        if job is not None:
+            job["secrets_deleted_utc"] = now()
+            job["secrets_dataset"] = f"{owner_slug}/{ds_slug} (deleted)"
+
+    if job is not None and state_path is not None:
+        atomic_json(state_path, job)
+        record_progress(job)
+    return results
+
+
 def note(path, marker, body):
     start, end = f"<!-- {marker}:start -->", f"<!-- {marker}:end -->"
     text = path.read_text(encoding="utf-8") if path.exists() else ""
@@ -539,7 +592,7 @@ WINDOWLESS = False
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["submit", "poll", "watch", "detach", "schedule", "sync-secrets", "accounts"])
+    p.add_argument("action", choices=["submit", "poll", "watch", "detach", "schedule", "sync-secrets", "accounts", "cleanup"])
     p.add_argument("--mode", choices=["smoke", "diagnose", "train"], default="smoke")
     p.add_argument("--slug", default="fongbe-p01-2t4-smoke")
     p.add_argument("--state")
@@ -557,6 +610,11 @@ def main():
     p.add_argument("--secrets-dataset", default=SECRETS_DATASET_SLUG,
                    help="private Kaggle dataset slug for MinIO/W&B/GitHub secrets (empty to disable)")
     p.add_argument("--no-secrets-dataset", action="store_true", help="do not sync/attach private secrets dataset")
+    p.add_argument("--kernel", help="cleanup: Kaggle kernel ref owner/slug (optional when --state is given)")
+    p.add_argument("--delete-secrets", action="store_true", help="cleanup: delete the private secrets dataset")
+    p.add_argument("--delete-kernel", action="store_true", help="cleanup: delete the Kaggle notebook/kernel")
+    p.add_argument("--all", dest="delete_all", action="store_true", help="cleanup: delete both secrets dataset and kernel")
+    p.add_argument("--force", action="store_true", help="cleanup: allow deleting a running/queued kernel")
     a = p.parse_args()
     secrets_slug = None if a.no_secrets_dataset or not a.secrets_dataset else a.secrets_dataset
     if a.action == "accounts":
@@ -567,6 +625,12 @@ def main():
             print(f"{k} -> {uname}")
     elif a.action == "sync-secrets":
         sync_secrets_dataset(account=a.account, dataset_slug=secrets_slug or SECRETS_DATASET_SLUG)
+    elif a.action == "cleanup":
+        cleanup(state_path=a.state, account=a.account, kernel=a.kernel,
+                secrets_dataset=None if a.state and a.secrets_dataset == SECRETS_DATASET_SLUG else a.secrets_dataset,
+                delete_secrets=a.delete_secrets or a.delete_all,
+                delete_kernel=a.delete_kernel or a.delete_all,
+                force=a.force)
     elif a.action == "submit":
         submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source, a.experiment, a.gpu_image,
                account=a.account, secrets_dataset=secrets_slug)

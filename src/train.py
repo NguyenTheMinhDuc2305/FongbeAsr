@@ -3,6 +3,7 @@ or w2v-BERT 2.0 fine-tuning with AdamW (proposal04)."""
 import argparse
 import collections
 from contextlib import nullcontext
+import gc
 import importlib.metadata
 import json
 import logging
@@ -204,13 +205,29 @@ def _train(cfg, ctx):
              "skipped_updates": 0, "consecutive_skips": 0, "wall_seconds": 0.0,
              "log_loss_sum": 0.0, "log_sample_count": 0}
     if saved:
-        optimizer.load_state_dict(saved["optimizer"])
+        if saved.get("optimizer_sharded"):
+            if not is_zero(optimizer):
+                raise ValueError("Sharded ZeRO checkpoint requires ZeroRedundancyOptimizer")
+            rp = Path(resume_path)
+            shard_path = rp.with_name(f"{rp.stem}.optim_rank{ctx.rank}.pt")
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Missing ZeRO optimizer shard for rank {ctx.rank}: {shard_path}")
+            shard_sd = torch.load(shard_path, map_location="cpu", weights_only=False,
+                                  mmap=os.environ.get("FONGBE_RESUME_MMAP", "1") == "1")
+            optimizer.optim.load_state_dict(shard_sd)
+            del shard_sd
+            gc.collect()
+        else:
+            optimizer.load_state_dict(saved["optimizer"])
         if os.environ.get("FONGBE_RESUME_CLONE_OPT", "0") == "1":
-            for st in optimizer.state.values():
+            target_opt = optimizer.optim if is_zero(optimizer) else optimizer
+            for st in target_opt.state.values():
                 for k, v in list(st.items()):
                     if torch.is_tensor(v):
                         st[k] = v.clone()
         scheduler.load_state_dict(saved["scheduler"])
+        if saved.get("optimizer_sharded"):
+            scheduler.step_batch(saved["state"]["step"])
         scaler.load_state_dict(saved["rank_states"][ctx.rank]["scaler"])
         load_transient_state(raw_model, saved["rank_states"][ctx.rank]["modules"])
         state.update(saved["state"])
@@ -313,8 +330,8 @@ def _train(cfg, ctx):
         resync(f"step {state['step']}")
         rank_states = ctx.gather({"rng": capture_rng(device), "scaler": scaler.state_dict(),
                                   "modules": transient_state(raw_model)})
-        if is_zero(optimizer):
-            optimizer.consolidate_state_dict(to=0)  # collective: every rank participates
+        sharded_zero = is_zero(optimizer)
+        last = run / "checkpoints/last.pt"
         def write_checkpoint():
             state.update(wall_seconds=prior_wall + time.monotonic()-start,
                          log_loss_sum=loss_sum, log_sample_count=loss_count)
@@ -325,22 +342,41 @@ def _train(cfg, ctx):
             best_path = run / "best/model.pt"
             best = (torch.load(best_path, map_location="cpu", weights_only=True)
                     if embed_best and best_path.exists() else None)
-            last = run / "checkpoints/last.pt"
             need = 1.3 * sum(t.numel() * t.element_size() for t in raw_model.state_dict().values()) * 3
             if last.exists() and shutil.disk_usage(run).free < need + 2e9:
                 # Not enough room for an atomic replace: drop the older file first (logged, rare).
                 logging.warning("Low disk (%.1f GB free): removing previous last.pt before writing",
                                 shutil.disk_usage(run).free / 1e9)
                 last.unlink()
-            atomic_torch_save(last, {
+            model_cpu = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
+            payload = {
                 "format": "fongbe_resume_v3", "identity": fingerprint, "world_size": ctx.world_size,
-                "effective_train_ids": effective_ids, "model": raw_model.state_dict(),
-                "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
-                "rank_states": rank_states, "state": dict(state), "logs": logs, "best_payload": best})
+                "effective_train_ids": effective_ids, "model": model_cpu,
+                "optimizer": None if sharded_zero else optimizer.state_dict(),
+                "optimizer_sharded": sharded_zero,
+                "scheduler": scheduler.state_dict(),
+                "rank_states": rank_states, "state": dict(state), "logs": logs, "best_payload": best}
+            atomic_torch_save(last, payload)
+            del model_cpu, payload
+            gc.collect()
             if state["step"] in keep_copies:  # smoke: resume-equality test needs an intermediate file
                 shutil.copyfile(last, run / f"checkpoints/step{state['step']}.pt")
-            logging.info("Saved step=%s checkpoint (all rank RNG/scaler states)", state["step"])
+            logging.info("Saved step=%s checkpoint (all rank RNG/scaler states, sharded_zero=%s)",
+                         state["step"], sharded_zero)
         ctx.primary_call(write_checkpoint)
+        if sharded_zero:
+            # Save each rank's local ZeRO optimizer shard sequentially to avoid consolidate_state_dict()
+            # CPU RAM spikes (which OOM-killed 33 GB Kaggle hosts on 600M-param w2v-BERT).
+            for r in range(ctx.world_size):
+                if ctx.rank == r:
+                    shard_file = last.with_name(f"{last.stem}.optim_rank{r}.pt")
+                    shard_sd = optimizer.optim.state_dict()
+                    atomic_torch_save(shard_file, shard_sd)
+                    del shard_sd
+                    gc.collect()
+                    if state["step"] in keep_copies:
+                        shutil.copyfile(shard_file, run / f"checkpoints/step{state['step']}.optim_rank{r}.pt")
+                ctx.barrier()
 
     def log_eval_to_tracker(record, scores, wer):
         tracker.log({("valid/" + k): v for k, v in record.items() if k != "step"}, state["step"])
