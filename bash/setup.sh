@@ -21,8 +21,11 @@ MODEL_TYPE=$(python -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))
 if [ "$MODEL_TYPE" = "w2v_bert_ctc" ]; then
   python -m pip install --quiet -r requirements-w2v.txt
   python -c "import transformers, wandb; print('transformers', transformers.__version__, 'wandb', wandb.__version__)"
+  python -m pytest -q -p no:warnings tests
+else
+  python -m pip install --quiet wandb
+  python -m pytest -q -p no:warnings tests --ignore=tests/test_w2vbert.py -k "not w2vbert"
 fi
-python -m pytest -q -p no:warnings tests
 if [ "$MODEL_TYPE" = "zipformer_ctc" ]; then
   python -m torch.distributed.run --standalone --nproc_per_node=2 --max_restarts=0 \
     -m src.smoke --config "$CONFIG"
