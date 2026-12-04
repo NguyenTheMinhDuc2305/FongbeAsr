@@ -12,7 +12,7 @@ import time
 if not __package__:  # executed as a script (e.g. by Windows Task Scheduler): make repo importable
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from src.common import ROOT, atomic_json, load_config, sha256
 
 TASK_NAME = "FongbeKaggleWatcher"
@@ -49,12 +49,82 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def api_client():
-    load_dotenv(ROOT / ".env")
+SECRETS_DATASET_SLUG = "fongbe-runtime-secrets"
+SECRETS_KEYS = ("MINIO_ENDPOINT_URL", "AccessKey", "Secretkey", "BUCKET", "WANDB_API_KEY", "GITHUB_TOKEN")
+
+
+def resolve_account_key(account=None):
+    """Map --account (e.g. '0', 'kaggle_training_token0', or None) to the .env key name."""
+    if account is None or str(account).strip() == "":
+        return "KAGGLE_API_TOKEN"
+    s = str(account).strip()
+    if s.isdigit():
+        return f"kaggle_training_token{s}"
+    return s
+
+
+def api_client(account=None):
+    env_vals = {k.strip(): (v or "").strip() for k, v in dotenv_values(ROOT / ".env").items()}
+    account_key = resolve_account_key(account)
+    token = env_vals.get(account_key) or os.environ.get(account_key)
+    if not token and account is None:
+        # Fallback to default Kaggle auth (e.g., ~/.kaggle/kaggle.json or KAGGLE_API_TOKEN)
+        load_dotenv(ROOT / ".env")
+    elif not token:
+        raise RuntimeError(f"Account key {account_key!r} not found or empty in .env")
+    else:
+        os.environ["KAGGLE_API_TOKEN"] = token
+        cfg_dir = Path("/tmp") / f"kaggle_cfg_{re.sub(r'[^a-zA-Z0-9_-]', '_', account_key)}"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["KAGGLE_CONFIG_DIR"] = str(cfg_dir)
     from kaggle.api.kaggle_api_extended import KaggleApi
     api = KaggleApi()
     api.authenticate()
-    return api
+    username = api.get_config_value("username")
+    if not username:
+        raise RuntimeError(f"Could not resolve Kaggle username for {account_key!r}")
+    return api, account_key, username
+
+
+def sync_secrets_dataset(account=None, dataset_slug=SECRETS_DATASET_SLUG):
+    """Create or update a PRIVATE Kaggle dataset holding MinIO, W&B and GitHub credentials from .env."""
+    import tempfile
+    api, account_key, username = api_client(account)
+    env_vals = {k.strip(): (v or "").strip() for k, v in dotenv_values(ROOT / ".env").items()}
+    payload = {}
+    for k in SECRETS_KEYS:
+        val = env_vals.get(k)
+        if not val and k == "BUCKET":
+            val = "fongbeasr"
+        if val:
+            payload[k] = val
+    missing = [k for k in ("MINIO_ENDPOINT_URL", "AccessKey", "Secretkey", "WANDB_API_KEY", "GITHUB_TOKEN")
+               if k not in payload]
+    if missing:
+        raise RuntimeError(f".env is missing required secrets for private dataset: {missing}")
+    dataset_ref = f"{username}/{dataset_slug}"
+    with tempfile.TemporaryDirectory(prefix="fongbe_secrets_") as td:
+        tmp = Path(td)
+        (tmp / "secrets.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        (tmp / "dataset-metadata.json").write_text(json.dumps({
+            "title": "Fongbe Runtime Secrets",
+            "id": dataset_ref,
+            "licenses": [{"name": "unknown"}],
+        }, indent=2), encoding="utf-8")
+        exists = False
+        try:
+            st = api.dataset_status(dataset_ref)
+            exists = bool(st)
+        except Exception:
+            exists = False
+        if exists:
+            api.dataset_create_version(str(tmp), version_notes=f"sync runtime secrets ({gmt7()})", quiet=True)
+            action = "updated"
+        else:
+            api.dataset_create_new(str(tmp), public=False, quiet=True)
+            action = "created (private)"
+    print(f"Secrets dataset {dataset_ref} {action} via {account_key} (keys: {sorted(payload.keys())})", flush=True)
+    return dataset_ref, account_key, username
 
 
 def note(path, marker, body):
@@ -69,22 +139,59 @@ def note(path, marker, body):
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
+def record_account_registry(job):
+    """Maintain a concise table in docs/PROPOSAL/kaggle_accounts_log.md mapping proposals -> Kaggle accounts."""
+    reg_path = ROOT / "docs/PROPOSAL/kaggle_accounts_log.md"
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    marker = "row-" + job["slug"]
+    acct = job.get("account_env_key") or "default"
+    user = job.get("kaggle_username") or job["kernel"].split("/")[0]
+    exp = job.get("experiment") or "proposal01"
+    row = (f"| `{exp}` | `{job['slug']}` | `{acct}` | `{user}` | "
+           f"[kernel]({job['url']}) | `{job['commit'][:8]}` | `{job.get('status', 'submitted')}` | {gmt7()} |")
+    if not reg_path.exists():
+        header = (
+            "# Kaggle Accounts & Proposal Run Registry\n\n"
+            "Bảng theo dõi tự động: mỗi thử nghiệm / proposal đang chạy bằng API key của tài khoản Kaggle nào.\n\n"
+            "| Proposal / Experiment | Slug | `.env` Account Key | Kaggle Username | Kernel | Commit | Status | Updated |\n"
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+        )
+        reg_path.write_text(header, encoding="utf-8", newline="\n")
+    text = reg_path.read_text(encoding="utf-8")
+    tag = f"<!-- {marker} -->"
+    line = f"{row} {tag}"
+    lines = text.splitlines()
+    replaced = False
+    for i, l in enumerate(lines):
+        if tag in l:
+            lines[i] = line
+            replaced = True
+            break
+    if not replaced:
+        lines.append(line)
+    reg_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
 def record_progress(job):
     next_check = job.get("next_check", "N/A")
     # docs/Progress.md is generated by the competition workflow (same file as progress.md on Windows): never write it.
     note(ROOT / "docs/kaggle_runs/jobs.md", "kaggle-" + job["slug"],
-         f"## Kaggle job: {job['mode']}\n"
-         f"- Updated: {gmt7()}\n- Kernel: {job['kernel']}\n- URL: {job['url']}\n"
+         f"## Kaggle job: {job['mode']} ({job.get('experiment', 'proposal01')})\n"
+         f"- Updated: {gmt7()}\n- Account key: `{job.get('account_env_key', 'default')}` (username: `{job.get('kaggle_username', job['kernel'].split('/')[0])}`)\n"
+         f"- Kernel: {job['kernel']}\n- URL: {job['url']}\n"
          f"- Commit: {job['commit']}\n- Mode: {job['mode']} (smoke is NOT competition training)\n"
          f"- Status: {job.get('status', 'submitted')}\n- Next poll: {gmt7(next_check)}\n"
          f"- Local state: {job['state_path']}\n- Output: {job.get('output_dir', 'not downloaded')}\n"
+         f"- Secrets dataset: {job.get('secrets_dataset') or 'none'}\n"
          f"- Details: {job.get('details', '')}\n"
          f"- Latest from log: {json.dumps(job.get('latest', {}), ensure_ascii=False)}\n"
          f"- Resume from: {job.get('resume_from') or 'fresh run'}")
+    record_account_registry(job)
 
 
-def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experiment=None, gpu_image=False):
-    api = api_client()
+def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experiment=None, gpu_image=False,
+           account=None, secrets_dataset=SECRETS_DATASET_SLUG):
+    api, account_key, username = api_client(account)
     if resume_from and not experiment:
         previous = ROOT / ".cache/kaggle" / resume_from.split("/")[-1] / "job.json"
         if previous.exists():
@@ -190,7 +297,11 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
         ]
     notebook_path = folder / "notebook.ipynb"
     atomic_json(notebook_path, nb)
-    username = api.get_config_value("username")
+    dataset_sources = []
+    attached_secrets = None
+    if secrets_dataset:
+        attached_secrets, _, _ = sync_secrets_dataset(account=account_key, dataset_slug=secrets_dataset)
+        dataset_sources.append(attached_secrets)
     kernel = f"{username}/{slug}"
     atomic_json(folder / "kernel-metadata.json", {
         "id": kernel, "title": slug.replace("-", " "), "code_file": "notebook.ipynb",
@@ -199,7 +310,7 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
         "enable_gpu": mode != "diagnose" or gpu_image,
         "machine_shape": None if mode == "diagnose" and not gpu_image else "NvidiaTeslaT4",
         "enable_internet": True,
-        "dataset_sources": [], "competition_sources": [],
+        "dataset_sources": dataset_sources, "competition_sources": [],
         "kernel_sources": [resume_from] if resume_from else [], "model_sources": [],
     })
     response = api.kernels_push(str(folder), acc=None if mode == "diagnose" and not gpu_image else "NvidiaTeslaT4",
@@ -211,7 +322,9 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
            "mode": mode, "commit": commit, "submitted_utc": now(), "status": "submitted",
            "state_path": str(state_path), "notebook_sha256": sha256(notebook_path),
            "version": getattr(response, "version_number", None), "resume_from": resume_from,
-           "audio_source": audio_source, "experiment": experiment, "config": config_path}
+           "audio_source": audio_source, "experiment": experiment, "config": config_path,
+           "account_env_key": account_key, "kaggle_username": username,
+           "secrets_dataset": attached_secrets}
     atomic_json(state_path, job)
     record_progress(job)
     print(json.dumps(job, indent=2))
@@ -263,7 +376,7 @@ def normalized_status(value):
 def poll(state_path):
     state_path = Path(state_path)
     job = json.loads(state_path.read_text(encoding="utf-8"))
-    api = api_client()
+    api, _, _ = api_client(job.get("account_env_key"))
     response = api.kernels_status(job["kernel"])
     job["status"] = normalized_status(response.status)
     job["checked_utc"] = now()
@@ -345,7 +458,8 @@ def next_session(job):
         return None, "not chaining: slug lacks -sN suffix"
     slug = f"{match.group(1)}{int(match.group(2)) + 1}"
     return (submit("train", slug, resume_from=job["kernel"], audio_source=job.get("audio_source", "hf"),
-                   experiment=job.get("experiment")),
+                   experiment=job.get("experiment"), account=job.get("account_env_key"),
+                   secrets_dataset=job.get("secrets_dataset").split("/")[-1] if job.get("secrets_dataset") else None),
             f"chained {slug} from step {step} (previous status {job['status']})")
 
 
@@ -425,23 +539,37 @@ WINDOWLESS = False
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["submit", "poll", "watch", "detach", "schedule"])
+    p.add_argument("action", choices=["submit", "poll", "watch", "detach", "schedule", "sync-secrets", "accounts"])
     p.add_argument("--mode", choices=["smoke", "diagnose", "train"], default="smoke")
     p.add_argument("--slug", default="fongbe-p01-2t4-smoke")
     p.add_argument("--state")
     p.add_argument("--interval", type=int, default=120)
     p.add_argument("--resume-from", help="previous training kernel owner/slug whose Output holds last.pt")
     p.add_argument("--commit", help="override pinned commit (default: HEAD, or the resumed job's commit)")
-    p.add_argument("--audio-source", choices=["hf", "minio", "gcs"], default="hf",
-                   help="train: gated HF dataset (signed CDN URLs), private MinIO mirror, or legacy GCS bucket")
+    p.add_argument("--audio-source", choices=["hf", "minio", "gcs"], default="minio",
+                   help="train: private MinIO mirror (default), gated HF dataset, or legacy GCS bucket")
     p.add_argument("--chain-sessions", type=int, default=0,
                    help="watch/detach: auto-submit up to N continuation sessions while training is 'paused'")
     p.add_argument("--max-hours", type=float, default=24)
     p.add_argument("--gpu-image", action="store_true", help="diagnose on the T4 image (same torch as training)")
     p.add_argument("--experiment", help="bash/experiments/<name>.sh (default proposal01, or the resumed job's)")
+    p.add_argument("--account", help=".env Kaggle token key or index (e.g. 0..7 or kaggle_training_token0)")
+    p.add_argument("--secrets-dataset", default=SECRETS_DATASET_SLUG,
+                   help="private Kaggle dataset slug for MinIO/W&B/GitHub secrets (empty to disable)")
+    p.add_argument("--no-secrets-dataset", action="store_true", help="do not sync/attach private secrets dataset")
     a = p.parse_args()
-    if a.action == "submit":
-        submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source, a.experiment, a.gpu_image)
+    secrets_slug = None if a.no_secrets_dataset or not a.secrets_dataset else a.secrets_dataset
+    if a.action == "accounts":
+        env_vals = {k.strip(): (v or "").strip() for k, v in dotenv_values(ROOT / ".env").items()}
+        keys = sorted(k for k in env_vals if k.startswith("kaggle_training_token") and env_vals[k])
+        for k in keys:
+            _, _, uname = api_client(k)
+            print(f"{k} -> {uname}")
+    elif a.action == "sync-secrets":
+        sync_secrets_dataset(account=a.account, dataset_slug=secrets_slug or SECRETS_DATASET_SLUG)
+    elif a.action == "submit":
+        submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source, a.experiment, a.gpu_image,
+               account=a.account, secrets_dataset=secrets_slug)
     elif not a.state:
         p.error("--state is required")
     elif a.action == "poll":

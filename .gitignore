@@ -5,6 +5,9 @@
 /outputs/
 /audio/
 /data/audio/
+/data/audio_*.tar
+/data/SHA256SUMS
+/data/.gitattributes
 __pycache__/
 *.py[cod]
 .pytest_cache/

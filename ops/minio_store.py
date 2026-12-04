@@ -36,11 +36,12 @@ TASK = "FongbeHfMirror"  # Windows scheduled task: wait for HF access -> mirror 
 
 def settings():
     cfg = {k.strip(): (v or "").strip() for k, v in dotenv_values(ROOT / ".env").items()}
-    missing = [k for k in ("MINIO_ENDPOINT_URL", "AccessKey", "Secretkey", "BUCKET") if not cfg.get(k)]
+    missing = [k for k in ("MINIO_ENDPOINT_URL", "AccessKey", "Secretkey") if not cfg.get(k)]
     if missing:
         raise RuntimeError(f".env is missing {missing}")
-    # S3 bucket names must be lowercase; the configured 'FongbeAsr' maps to 'fongbeasr'.
-    return cfg["MINIO_ENDPOINT_URL"], cfg["AccessKey"], cfg["Secretkey"], cfg["BUCKET"].lower()
+    # S3 bucket names must be lowercase; default to 'fongbeasr' if BUCKET is not explicitly set.
+    bucket_name = (cfg.get("BUCKET") or "fongbeasr").lower()
+    return cfg["MINIO_ENDPOINT_URL"], cfg["AccessKey"], cfg["Secretkey"], bucket_name
 
 
 def client():
