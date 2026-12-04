@@ -63,6 +63,10 @@ class DistributedContext:
         dist.all_gather_object(values, value)
         return values
 
+    def barrier(self):
+        if self.world_size > 1:
+            dist.barrier()
+
     def primary_call(self, function):
         if self.world_size == 1:
             return function()

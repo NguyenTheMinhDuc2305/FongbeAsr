@@ -19,10 +19,15 @@ def worker(rank, config, directory, phase):
     if phase == "resume":
         os.environ["FONGBE_RESUME"] = str(checkpoint)
     original = trainer.atomic_torch_save
+    shard_captured = [False]
     def capture(path, value):
         original(path, value)
-        if rank == 0 and phase == "full" and value.get("state", {}).get("step") == 1:
-            original(checkpoint, value)
+        if phase == "full":
+            if rank == 0 and isinstance(value, dict) and value.get("state", {}).get("step") == 1:
+                original(checkpoint, value)
+            elif Path(path).name == f"last.optim_rank{rank}.pt" and not shard_captured[0]:
+                shard_captured[0] = True
+                original(checkpoint.with_name(f"{checkpoint.stem}.optim_rank{rank}.pt"), value)
     trainer.atomic_torch_save = capture
     trainer.train(config)
 
