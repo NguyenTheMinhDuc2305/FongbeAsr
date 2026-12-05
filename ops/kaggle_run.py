@@ -264,8 +264,18 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
     commit = commit or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, **NO_WINDOW).strip()
     if mode == "train" and resume_from is None and slug.endswith(("-s2", "-s3", "-s4")):
         raise RuntimeError("Continuation sessions must pass --resume-from <previous kernel>")
+    if mode == "infer" and not resume_from:
+        raise RuntimeError("infer mode requires --resume-from <owner/slug> holding best/model.pt")
     audio_manifest = None
-    if mode == "train" and audio_source == "minio":
+    if mode == "infer":
+        if audio_source == "minio":
+            from ops.minio_store import presigned_archives
+            audio_manifest = presigned_archives(["test"])
+        elif audio_source == "hf":
+            from ops.hf_source import REPO, archive_manifest
+            revision, archives = archive_manifest(["test"])
+            audio_manifest = {"source": f"hf:{REPO}@{revision}", "archives": archives}
+    elif mode == "train" and audio_source == "minio":
         # Private mirror: verify completeness locally, then hand Kaggle only presigned GET URLs.
         from ops.minio_store import presigned_archives, client, read_manifest
         mirrored = read_manifest(client())
@@ -347,6 +357,54 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
         ]
         nb["cells"][3]["source"] = [
             'print("Smoke job complete. No audio download or competition training attempted.")\n'
+        ]
+    if mode == "infer":
+        # Download test audio only, locate best/model.pt from attached kernel_sources, run GPU inference.
+        dl_src = "".join(nb["cells"][2]["source"]).replace('"--config", CONFIG', '"--config", CONFIG, "--include-test"')
+        nb["cells"][2]["source"] = [
+            "import glob\n",
+            "found_best = sorted(glob.glob('/kaggle/input/**/best/model.pt', recursive=True))\n",
+            "assert len(found_best) == 1, f'Expected 1 best/model.pt in /kaggle/input, found: {found_best}'\n",
+            "BEST_CKPT = found_best[0]\n",
+            "print('Using checkpoint:', BEST_CKPT)\n",
+        ] + dl_src.splitlines(keepends=True)
+        # Override fetch_audio call to only download test archives (avoid downloading 17-40 GB train audio)
+        nb["cells"][2]["source"] = [
+            "import glob\n",
+            "found_best = sorted(glob.glob('/kaggle/input/**/best/model.pt', recursive=True))\n",
+            "assert len(found_best) == 1, f'Expected 1 best/model.pt in /kaggle/input, found: {found_best}'\n",
+            "BEST_CKPT = found_best[0]\n",
+            "print('Using checkpoint:', BEST_CKPT)\n",
+            "manifest_path = Path('/kaggle/temp/audio_manifest.json')\n",
+            f"manifest_path.write_text({json.dumps(audio_manifest)!r})\n",
+            "subprocess.run(['git', '-C', str(PROJECT), 'fetch', '-q', 'origin', 'main'], check=True)\n",
+            "fetcher = Path('/kaggle/temp/fetch_audio.py')\n",
+            "fetcher.write_bytes(subprocess.check_output(['git', '-C', str(PROJECT), 'show', 'FETCH_HEAD:ops/fetch_audio.py']))\n",
+            "import json as _json, hashlib as _hl, urllib.request as _ur, tarfile as _tf, shutil as _sh, base64 as _b64\n",
+            "_m = _json.loads(manifest_path.read_text())\n",
+            "_root = Path(os.environ['FONGBE_AUDIO_ROOT'])\n",
+            "_root.mkdir(parents=True, exist_ok=True)\n",
+            "for _name, _entry in sorted(_m.items()):\n",
+            "    with _ur.urlopen(_entry['url'], timeout=300) as _resp:\n",
+            "        with _tf.open(fileobj=_resp, mode='r|') as _tar:\n",
+            "            for _mem in _tar:\n",
+            "                if _mem.isfile() and _mem.name.endswith('.wav'):\n",
+            "                    _dst = _root / _mem.name\n",
+            "                    _dst.parent.mkdir(parents=True, exist_ok=True)\n",
+            "                    with _tar.extractfile(_mem) as _s, _dst.open('wb') as _d:\n",
+            "                        _sh.copyfileobj(_s, _d, 4*2**20)\n",
+            "    print('Extracted test archive:', _name, flush=True)\n",
+        ]
+        nb["cells"][3]["source"] = [
+            "subprocess.run([\n",
+            "    'python', '-m', 'src.infer',\n",
+            "    '--checkpoint', BEST_CKPT,\n",
+            "    '--csv', 'data/Test.csv',\n",
+            "    '--root', os.environ['FONGBE_AUDIO_ROOT'],\n",
+            "    '--output', '/kaggle/working/submission.csv',\n",
+            "    '--device', 'cuda', '--threads', '4', '--syllabify'\n",
+            "], cwd=PROJECT, check=True)\n",
+            "print('Inference complete! Output: /kaggle/working/submission.csv')\n",
         ]
     notebook_path = folder / "notebook.ipynb"
     atomic_json(notebook_path, nb)
@@ -593,7 +651,7 @@ WINDOWLESS = False
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=["submit", "poll", "watch", "detach", "schedule", "sync-secrets", "accounts", "cleanup"])
-    p.add_argument("--mode", choices=["smoke", "diagnose", "train"], default="smoke")
+    p.add_argument("--mode", choices=["smoke", "diagnose", "train", "infer"], default="smoke")
     p.add_argument("--slug", default="fongbe-p01-2t4-smoke")
     p.add_argument("--state")
     p.add_argument("--interval", type=int, default=120)
