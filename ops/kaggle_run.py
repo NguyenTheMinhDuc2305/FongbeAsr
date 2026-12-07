@@ -243,7 +243,8 @@ def record_progress(job):
 
 
 def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experiment=None, gpu_image=False,
-           account=None, secrets_dataset=SECRETS_DATASET_SLUG, init_weights_s3=None, pseudo_labels_s3=None):
+           account=None, secrets_dataset=SECRETS_DATASET_SLUG, init_weights_s3=None, pseudo_labels_s3=None,
+           accelerator="NvidiaTeslaT4"):
     api, account_key, username = api_client(account)
     if resume_from and not experiment:
         previous = ROOT / ".cache/kaggle" / resume_from.split("/")[-1] / "job.json"
@@ -483,12 +484,12 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
         "language": "python", "kernel_type": "notebook", "is_private": True,
         # diagnose --gpu-image: CPU tests on the GPU image (its torch build differs from the CPU image's).
         "enable_gpu": mode != "diagnose" or gpu_image,
-        "machine_shape": None if mode == "diagnose" and not gpu_image else "NvidiaTeslaT4",
+        "machine_shape": None if mode == "diagnose" and not gpu_image else accelerator,
         "enable_internet": True,
         "dataset_sources": dataset_sources, "competition_sources": [],
         "kernel_sources": [resume_from] if resume_from else [], "model_sources": [],
     })
-    response = api.kernels_push(str(folder), acc=None if mode == "diagnose" and not gpu_image else "NvidiaTeslaT4",
+    response = api.kernels_push(str(folder), acc=None if mode == "diagnose" and not gpu_image else accelerator,
                                 timeout="43200" if mode in ("train", "pseudo_label") else "3600")
     errors = getattr(response, "error", None)
     if errors:
@@ -738,6 +739,8 @@ def main():
     p.add_argument("--all", dest="delete_all", action="store_true", help="cleanup: delete both secrets dataset and kernel")
     p.add_argument("--init-weights-s3", help="MinIO S3 key for warm-start / teacher model.pt (e.g. models/p04_a1_swa.pt)")
     p.add_argument("--pseudo-labels-s3", help="MinIO S3 key for pseudo_labels CSV overlay")
+    p.add_argument("--accelerator", default="NvidiaTeslaT4", choices=["NvidiaTeslaT4", "NvidiaTeslaP100"],
+                   help="Kaggle GPU machine_shape (default NvidiaTeslaT4; use NvidiaTeslaP100 for 1-GPU jobs)")
     p.add_argument("--force", action="store_true", help="cleanup: allow deleting a running/queued kernel")
     a = p.parse_args()
     secrets_slug = None if a.no_secrets_dataset or not a.secrets_dataset else a.secrets_dataset
@@ -758,7 +761,8 @@ def main():
     elif a.action == "submit":
         submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source, a.experiment, a.gpu_image,
                account=a.account, secrets_dataset=secrets_slug,
-               init_weights_s3=a.init_weights_s3, pseudo_labels_s3=a.pseudo_labels_s3)
+               init_weights_s3=a.init_weights_s3, pseudo_labels_s3=a.pseudo_labels_s3,
+               accelerator=a.accelerator)
     elif not a.state:
         p.error("--state is required")
     elif a.action == "poll":
