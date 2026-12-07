@@ -248,6 +248,30 @@ def presigned_archives(groups, expires=24 * 3600, prefix=PREFIX):
                 "size": m["size"], "md5": m["md5"]} for n, m in sorted(chosen.items())}
 
 
+def upload_object(local_path, s3_key):
+    """Upload a local artifact (checkpoint, CSV, LM) to MinIO and return its s3_key, size, sha256."""
+    local_path = Path(local_path)
+    if not local_path.is_file():
+        raise FileNotFoundError(local_path)
+    s3 = client()
+    bkt = bucket()
+    size = local_path.stat().st_size
+    t0 = time.monotonic()
+    s3.upload_file(str(local_path), bkt, s3_key)
+    elapsed = time.monotonic() - t0
+    print(f"Uploaded {local_path} -> s3://{bkt}/{s3_key} ({size/1e6:.1f} MB in {elapsed:.1f}s)", flush=True)
+    return {"bucket": bkt, "key": s3_key, "size": size}
+
+
+def presigned_object(s3_key, expires=24 * 3600):
+    """Verify object exists in MinIO and return {key, size, url}."""
+    s3 = client()
+    bkt = bucket()
+    head = s3.head_object(Bucket=bkt, Key=s3_key)
+    url = s3.generate_presigned_url("get_object", Params={"Bucket": bkt, "Key": s3_key}, ExpiresIn=expires)
+    return {"key": s3_key, "size": int(head["ContentLength"]), "url": url}
+
+
 def status(prefix=PREFIX):
     s3 = client()
     manifest = read_manifest(s3, prefix)["archives"]

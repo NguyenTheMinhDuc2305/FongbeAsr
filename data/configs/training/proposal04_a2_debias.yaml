@@ -1,0 +1,100 @@
+# Proposal 04-A2 Stage-2 Debiasing: warm-start from P04-A2 (335h all_labels), fine-tune on clean reliable+religious.
+run_name: p04_w2vbert_a2_debias_clean_2t4_s42_v1
+paths:
+  audio_root: /kaggle/temp/fongbe
+  output_root: /kaggle/working/outputs
+download:
+  source: minio_presigned
+  include_test: false
+tokenizer: data/tokenizers/fon_char_nfd_v1
+data:
+  manifest: data/splits/all_labels_valspk_jdg_v1/manifest.json
+  train_csv: data/splits/all_labels_valspk_jdg_v1/train.csv
+  valid_general_csv: data/splits/all_labels_valspk_jdg_v1/valid_general.csv
+  valid_religious_csv: data/splits/all_labels_valspk_jdg_v1/valid_religious.csv
+  test_csv: data/Test.csv
+  max_train_seconds: 30
+  drop_longer_than: 20
+  sources: [reliable, religious]
+features:
+  type: w2vbert
+  implementation: hf
+  sample_rate: 16000
+model:
+  type: w2v_bert_ctc
+  pretrained: facebook/w2v-bert-2.0
+  revision: da985ba0987f70aaeb84a80f2851cfac8c697a7b
+  add_adapter: true
+  num_adapter_layers: 1
+  adapter_kernel_size: 3
+  adapter_stride: 2
+  layerdrop: 0.05
+  hidden_dropout: 0.05
+  activation_dropout: 0.05
+  attention_dropout: 0.05
+  feat_proj_dropout: 0.0
+  final_dropout: 0.1
+  apply_spec_augment: true
+  mask_time_prob: 0.05
+  mask_time_length: 10
+  mask_time_min_masks: 2
+  mask_feature_prob: 0.0
+  gradient_checkpointing: true
+augmentation:
+  type: none
+  speed_perturb: [0.9, 1.0, 1.1]
+training:
+  seed: 102
+  device: cuda
+  num_devices: 2
+  precision: fp16
+  amp_init_scale: 65536.0
+  amp_icefall_scale_policy: false
+  max_grad_norm: 1.0
+  replica_sync_tolerance: 0.000001
+  max_duration_per_gpu: 120
+  max_utterances_per_batch: 64
+  ref_duration: 600
+  gradient_accumulation: 2
+  bucket_size: 4096
+  num_workers: 3
+  cpu_threads: 1
+  max_epochs: 5
+  max_steps: 5400
+  session_hours: 11.0
+  log_every: 25
+  save_every: 200
+  eval_every: 540
+  evaluate_each_epoch: true
+  optimizer:
+    name: AdamW
+    zero: true
+    lr: 0.000025
+    betas: [0.9, 0.98]
+    eps: 0.00000001
+    weight_decay: 0.01
+  scheduler:
+    name: linear_warmup_decay
+    warmup_fraction: 0.06
+    total_steps: 5400
+checkpointing:
+  export_dtype: fp16
+  embed_best_in_resume: false
+  keep_snapshots: 5
+  snapshot_min_free_gb: 8
+evaluation:
+  batch_size: 8
+  sort_by_duration: true
+  num_workers: 2
+  decoder: greedy
+  primary_metric: all_leaderboard_score
+tracking:
+  wandb: true
+  project: frugal-tonal-asr-challenge-for-fongbe
+  run_name: r2-p04-a2-debias-clean
+  proposal: "04"
+  round: 2
+  location: kaggle
+  tags: [proposal-04, round-2, kaggle, a2-debias, teacher]
+resume:
+  checkpoint: null

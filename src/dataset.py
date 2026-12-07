@@ -34,7 +34,7 @@ def output_frames(n_samples, feature_cfg, model_cfg=None):
     return max(0, (((frames - 7) // 2) + 1) // 2)
 
 
-def preflight(rows, root, tokenizer, features, training, report, model_cfg=None):
+def preflight(rows, root, tokenizer, features, training, report, model_cfg=None, max_speed=1.0):
     kept, rejected = [], []
     seen = set()
     for row in tqdm(rows, desc="Audio preflight", leave=False):
@@ -52,7 +52,8 @@ def preflight(rows, root, tokenizer, features, training, report, model_cfg=None)
         labels = tokenizer.encode(row["transcription"])
         if not labels:
             raise ValueError(f"Empty target: {row['id']}")
-        feasible = output_frames(info.frames, features, model_cfg) >= tokenizer.minimum_ctc_frames(labels)
+        eff_frames = int(info.frames / max_speed) - 16 if (training and max_speed > 1.0) else info.frames
+        feasible = output_frames(eff_frames, features, model_cfg) >= tokenizer.minimum_ctc_frames(labels)
         if training and not feasible:
             rejected.append({"id": row["id"], "reason": "ctc_infeasible"})
         else:
@@ -65,31 +66,41 @@ def preflight(rows, root, tokenizer, features, training, report, model_cfg=None)
     return kept
 
 
-def load_features(path, cfg):
+def load_features(path, cfg, speed=1.0):
     wave, sr = sf.read(path, dtype="float32", always_2d=True)
     if sr != cfg["sample_rate"] or wave.shape[1] != 1:
         raise ValueError(f"Expected mono {cfg['sample_rate']}Hz audio: {path}")
+    w = wave[:, 0]
+    if speed != 1.0:
+        t = torch.from_numpy(w.copy()).unsqueeze(0)
+        new_freq = int(round(sr / float(speed)))
+        t = torchaudio.functional.resample(t, orig_freq=sr, new_freq=new_freq)
+        w = t.squeeze(0).numpy()
     if feature_type(cfg) == "w2vbert":
         from src.features import w2vbert_features
-        if not np.isfinite(wave).all() or wave.shape[0] < 2 * 400:
+        if not np.isfinite(w).all() or w.shape[0] < 2 * 400:
             raise ValueError(f"Invalid or too short waveform: {path}")
-        return w2vbert_features(wave[:, 0], cfg.get("implementation", "hf"))
-    x = torch.from_numpy(wave[:, 0].copy()).unsqueeze(0) * 32768.0
+        return w2vbert_features(w, cfg.get("implementation", "hf"))
+    x = torch.from_numpy(w.copy()).unsqueeze(0) * 32768.0
     if not torch.isfinite(x).all() or x.shape[1] < int(sr * cfg["frame_length"] / 1000):
         raise ValueError(f"Invalid or too short waveform: {path}")
-    return torchaudio.compliance.kaldi.fbank(
+    fb = torchaudio.compliance.kaldi.fbank(
         x, sample_frequency=sr, num_mel_bins=cfg["num_mel_bins"],
         frame_length=cfg["frame_length"], frame_shift=cfg["frame_shift"],
         dither=cfg["dither"], snip_edges=cfg["snip_edges"],
         high_freq=cfg["high_freq"], energy_floor=0.0,
     )
+    if cfg.get("cmvn", False):
+        fb = (fb - fb.mean(0, keepdim=True)) / fb.std(0, unbiased=False, keepdim=True).clamp_min(1e-5)
+    return fb
 
 
 class SpeechDataset(Dataset):
-    def __init__(self, rows, root, tokenizer, features):
+    def __init__(self, rows, root, tokenizer, features, speed_perturb=None):
         self.rows, self.root, self.tokenizer, self.features = rows, Path(root), tokenizer, features
-        # Padded frames are masked (w2v-BERT attention mask) or use the log-floor (fbank, as before).
-        self.pad_value = 0.0 if feature_type(features) == "w2vbert" else math.log(1e-10)
+        self.speed_perturb = [float(s) for s in speed_perturb] if speed_perturb else None
+        # Padded frames are masked (w2v-BERT attention mask) or use 0.0 (CMVN) / log-floor (raw fbank).
+        self.pad_value = 0.0 if (feature_type(features) == "w2vbert" or features.get("cmvn", False)) else math.log(1e-10)
 
     def __len__(self):
         return len(self.rows)
@@ -97,8 +108,9 @@ class SpeechDataset(Dataset):
     def __getitem__(self, index):
         row = self.rows[index]
         labels = self.tokenizer.encode(row["transcription"]) if "transcription" in row else []
+        speed = random.choice(self.speed_perturb) if self.speed_perturb else 1.0
         return {"id": row["id"], "reference": row.get("transcription", ""),
-                "features": load_features(self.root / row["audio_path"], self.features),
+                "features": load_features(self.root / row["audio_path"], self.features, speed=speed),
                 "labels": torch.tensor(labels, dtype=torch.long)}
 
 

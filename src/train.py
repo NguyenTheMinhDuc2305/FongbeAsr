@@ -32,6 +32,42 @@ from src.tracking import Tracker
 from src.vendor.icefall.optim import ScaledAdam, Eden
 
 
+def apply_pseudo_labels(rows, dcfg):
+    """Optional overlay of Teacher pseudo-labels onto 'uncertain' rows, keeping train.csv SHA256 intact."""
+    pl_path = os.environ.get("FONGBE_PSEUDO_LABELS") or dcfg.get("pseudo_labels_csv")
+    if not pl_path:
+        return rows, None
+    pl_rows = read_csv(project_path(pl_path))
+    max_seg_wer = dcfg.get("pseudo_max_seg_wer")
+    min_logprob = dcfg.get("pseudo_min_logprob")
+    by_id = {}
+    for r in pl_rows:
+        pred = (r.get("pred_transcription") or r.get("transcription") or "").strip()
+        if not pred:
+            continue
+        if max_seg_wer is not None and float(r.get("seg_wer", 0.0)) > float(max_seg_wer):
+            continue
+        if min_logprob is not None and float(r.get("mean_logprob", 0.0)) < float(min_logprob):
+            continue
+        by_id[r["id"]] = pred
+    kept, stats = [], {"input": len(rows), "replaced": 0, "dropped_uncertain": 0, "kept_clean": 0}
+    for r in rows:
+        if r.get("source") == "uncertain":
+            if r["id"] in by_id:
+                nr = dict(r)
+                nr["transcription"] = by_id[r["id"]]
+                kept.append(nr)
+                stats["replaced"] += 1
+            else:
+                stats["dropped_uncertain"] += 1
+        else:
+            kept.append(r)
+            stats["kept_clean"] += 1
+    stats["kept_total"] = len(kept)
+    stats["kept_hours"] = round(sum(float(r["duration"]) for r in kept) / 3600, 3)
+    return kept, stats
+
+
 def filter_rows(rows, dcfg):
     """Allowed DROP options only (no waveform cutting): label sources and a maximum duration.
     Returns kept rows and a per-source report of what was dropped (count, hours)."""
@@ -145,11 +181,17 @@ def _train(cfg, ctx):
                         format=f"%(asctime)s rank={ctx.rank} %(levelname)s %(message)s",
                         handlers=handlers, force=True)
     rows, filter_report = filter_rows(read_csv(project_path(cfg["data"]["train_csv"])), cfg["data"])
+    rows, pl_report = apply_pseudo_labels(rows, cfg["data"])
+    if pl_report is not None:
+        filter_report["pseudo_labels"] = pl_report
+        logging.info("Pseudo-label overlay: %s", json.dumps(pl_report))
     ctx.primary_call(lambda: atomic_json(run / "reports/train_filter.json", filter_report))
     logging.info("Training rows after source/duration filter: %s", json.dumps(filter_report))
+    speed_perturb = cfg.get("augmentation", {}).get("speed_perturb") or None
+    max_speed = max(float(s) for s in speed_perturb) if speed_perturb else 1.0
     def check_audio():
         kept = preflight(rows, root, tokenizer, cfg["features"], True, run / "reports/train_preflight.json",
-                         cfg["model"])
+                         cfg["model"], max_speed=max_speed)
         for name in ("general", "religious"):
             preflight(read_csv(project_path(cfg["data"][f"valid_{name}_csv"])), root, tokenizer,
                       cfg["features"], False, run / f"reports/valid_{name}_preflight.json", cfg["model"])
@@ -160,7 +202,7 @@ def _train(cfg, ctx):
     effective_ids = json_hash([r["id"] for r in rows])
     if saved and saved["effective_train_ids"] != effective_ids:
         raise ValueError("Usable audio set changed since checkpoint")
-    dataset = SpeechDataset(rows, root, tokenizer, cfg["features"])
+    dataset = SpeechDataset(rows, root, tokenizer, cfg["features"], speed_perturb=speed_perturb)
     if cfg["model"].get("pretrained"):
         def prefetch():  # one download into the shared HF cache, then every rank loads from disk
             from huggingface_hub import snapshot_download
@@ -170,6 +212,15 @@ def _train(cfg, ctx):
     raw_model = build_model(cfg["model"], tokenizer, cfg["features"].get("num_mel_bins")).to(device)
     if saved:
         raw_model.load_state_dict(saved["model"])
+    else:
+        init_weights = os.environ.get("FONGBE_INIT_WEIGHTS") or tcfg.get("init_weights")
+        if init_weights:
+            payload = torch.load(init_weights, map_location="cpu", weights_only=True)
+            sd = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
+            sd = {k: (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
+            raw_model.load_state_dict(sd, strict=True)
+            logging.info("Warm-started model weights from %s (step=%s)", init_weights,
+                         payload.get("step") if isinstance(payload, dict) else "unknown")
     model = ctx.wrap(raw_model)
     ocfg = dict(tcfg["optimizer"])
     scfg = dict(tcfg["scheduler"])

@@ -243,7 +243,7 @@ def record_progress(job):
 
 
 def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experiment=None, gpu_image=False,
-           account=None, secrets_dataset=SECRETS_DATASET_SLUG):
+           account=None, secrets_dataset=SECRETS_DATASET_SLUG, init_weights_s3=None, pseudo_labels_s3=None):
     api, account_key, username = api_client(account)
     if resume_from and not experiment:
         previous = ROOT / ".cache/kaggle" / resume_from.split("/")[-1] / "job.json"
@@ -264,10 +264,23 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
     commit = commit or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, **NO_WINDOW).strip()
     if mode == "train" and resume_from is None and slug.endswith(("-s2", "-s3", "-s4")):
         raise RuntimeError("Continuation sessions must pass --resume-from <previous kernel>")
-    if mode == "infer" and not resume_from:
-        raise RuntimeError("infer mode requires --resume-from <owner/slug> holding best/model.pt")
+    if mode == "infer" and not resume_from and not init_weights_s3:
+        raise RuntimeError("infer mode requires --resume-from <owner/slug> or --init-weights-s3")
+    if mode == "pseudo_label" and not init_weights_s3 and not resume_from:
+        raise RuntimeError("pseudo_label mode requires --init-weights-s3 or --resume-from")
+    init_weights_info = None
+    pseudo_labels_info = None
+    if init_weights_s3:
+        from ops.minio_store import presigned_object
+        init_weights_info = presigned_object(init_weights_s3)
+    if pseudo_labels_s3:
+        from ops.minio_store import presigned_object
+        pseudo_labels_info = presigned_object(pseudo_labels_s3)
     audio_manifest = None
-    if mode == "infer":
+    if mode == "pseudo_label":
+        from ops.minio_store import presigned_archives
+        audio_manifest = presigned_archives(["train_uncertain"])
+    elif mode == "infer":
         if audio_source == "minio":
             from ops.minio_store import presigned_archives
             audio_manifest = presigned_archives(["test"])
@@ -315,6 +328,10 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
                 text = text.replace('RESUME_CHECKPOINT = ""', 'RESUME_CHECKPOINT = "auto"')
             if audio_manifest:
                 text = text.replace('AUDIO_MANIFEST_JSON = ""', f"AUDIO_MANIFEST_JSON = {json.dumps(audio_manifest)!r}")
+            if init_weights_info:
+                text = text.replace('INIT_WEIGHTS_JSON = ""', f"INIT_WEIGHTS_JSON = {json.dumps(init_weights_info)!r}")
+            if pseudo_labels_info:
+                text = text.replace('PSEUDO_LABELS_JSON = ""', f"PSEUDO_LABELS_JSON = {json.dumps(pseudo_labels_info)!r}")
             cell["source"] = text.splitlines(keepends=True)
             cell["outputs"], cell["execution_count"] = [], None
     if mode == "diagnose":
@@ -358,6 +375,51 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
         nb["cells"][3]["source"] = [
             'print("Smoke job complete. No audio download or competition training attempted.")\n'
         ]
+    if mode == "pseudo_label":
+        nb["cells"][2]["source"] = [
+            "import json as _json, urllib.request as _ur, tarfile as _tf, shutil as _sh\n",
+            "from concurrent.futures import ThreadPoolExecutor, as_completed\n",
+            "manifest_path = Path('/kaggle/temp/audio_manifest.json')\n",
+            f"manifest_path.write_text({json.dumps(audio_manifest)!r})\n",
+            "_m = _json.loads(manifest_path.read_text())\n",
+            "_root = Path(os.environ['FONGBE_AUDIO_ROOT'])\n",
+            "_root.mkdir(parents=True, exist_ok=True)\n",
+            "def _extract(_item):\n",
+            "    _name, _entry = _item\n",
+            "    _n = 0\n",
+            "    with _ur.urlopen(_entry['url'], timeout=300) as _resp:\n",
+            "        with _tf.open(fileobj=_resp, mode='r|') as _tar:\n",
+            "            for _mem in _tar:\n",
+            "                if _mem.isfile() and _mem.name.endswith('.wav'):\n",
+            "                    _dst = _root / _mem.name\n",
+            "                    _dst.parent.mkdir(parents=True, exist_ok=True)\n",
+            "                    with _tar.extractfile(_mem) as _s, _dst.open('wb') as _d:\n",
+            "                        _sh.copyfileobj(_s, _d, 4*2**20)\n",
+            "                    _n += 1\n",
+            "    return _name, _n\n",
+            "with ThreadPoolExecutor(max_workers=3) as _pool:\n",
+            "    for _fut in as_completed([_pool.submit(_extract, it) for it in sorted(_m.items())]):\n",
+            "        _nm, _cnt = _fut.result()\n",
+            "        print(f'Extracted uncertain archive: {_nm} ({_cnt} wavs)', flush=True)\n",
+        ]
+        nb["cells"][3]["source"] = [
+            "import glob\n",
+            "CKPT = os.environ.get('FONGBE_INIT_WEIGHTS')\n",
+            "if not CKPT:\n",
+            "    found = sorted(glob.glob('/kaggle/input/**/best/model.pt', recursive=True))\n",
+            "    assert len(found) == 1, f'Expected 1 best/model.pt, found {found}'\n",
+            "    CKPT = found[0]\n",
+            "print('Pseudo-labeling with checkpoint:', CKPT, flush=True)\n",
+            "subprocess.run([\n",
+            "    'python', '-m', 'src.pseudo_label',\n",
+            "    '--checkpoint', CKPT,\n",
+            "    '--csv', 'data/splits/all_labels_valspk_jdg_v1/train.csv',\n",
+            "    '--root', os.environ['FONGBE_AUDIO_ROOT'],\n",
+            "    '--output', '/kaggle/working/pseudo_labels_uncertain.csv',\n",
+            "    '--source', 'uncertain', '--max-duration', '20.0', '--batch-size', '16', '--num-workers', '2'\n",
+            "], cwd=PROJECT, check=True)\n",
+            "print('Pseudo-labeling complete! Output: /kaggle/working/pseudo_labels_uncertain.csv')\n",
+        ]
     if mode == "infer":
         # Download test audio only, locate best/model.pt from attached kernel_sources, run GPU inference.
         dl_src = "".join(nb["cells"][2]["source"]).replace('"--config", CONFIG', '"--config", CONFIG, "--include-test"')
@@ -371,9 +433,11 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
         # Override fetch_audio call to only download test archives (avoid downloading 17-40 GB train audio)
         nb["cells"][2]["source"] = [
             "import glob\n",
-            "found_best = sorted(glob.glob('/kaggle/input/**/best/model.pt', recursive=True))\n",
-            "assert len(found_best) == 1, f'Expected 1 best/model.pt in /kaggle/input, found: {found_best}'\n",
-            "BEST_CKPT = found_best[0]\n",
+            "BEST_CKPT = os.environ.get('FONGBE_INIT_WEIGHTS')\n",
+            "if not BEST_CKPT:\n",
+            "    found_best = sorted(glob.glob('/kaggle/input/**/best/model.pt', recursive=True))\n",
+            "    assert len(found_best) == 1, f'Expected 1 best/model.pt in /kaggle/input, found: {found_best}'\n",
+            "    BEST_CKPT = found_best[0]\n",
             "print('Using checkpoint:', BEST_CKPT)\n",
             "manifest_path = Path('/kaggle/temp/audio_manifest.json')\n",
             f"manifest_path.write_text({json.dumps(audio_manifest)!r})\n",
@@ -651,7 +715,7 @@ WINDOWLESS = False
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=["submit", "poll", "watch", "detach", "schedule", "sync-secrets", "accounts", "cleanup"])
-    p.add_argument("--mode", choices=["smoke", "diagnose", "train", "infer"], default="smoke")
+    p.add_argument("--mode", choices=["smoke", "diagnose", "train", "infer", "pseudo_label"], default="smoke")
     p.add_argument("--slug", default="fongbe-p01-2t4-smoke")
     p.add_argument("--state")
     p.add_argument("--interval", type=int, default=120)
@@ -672,6 +736,8 @@ def main():
     p.add_argument("--delete-secrets", action="store_true", help="cleanup: delete the private secrets dataset")
     p.add_argument("--delete-kernel", action="store_true", help="cleanup: delete the Kaggle notebook/kernel")
     p.add_argument("--all", dest="delete_all", action="store_true", help="cleanup: delete both secrets dataset and kernel")
+    p.add_argument("--init-weights-s3", help="MinIO S3 key for warm-start / teacher model.pt (e.g. models/p04_a1_swa.pt)")
+    p.add_argument("--pseudo-labels-s3", help="MinIO S3 key for pseudo_labels CSV overlay")
     p.add_argument("--force", action="store_true", help="cleanup: allow deleting a running/queued kernel")
     a = p.parse_args()
     secrets_slug = None if a.no_secrets_dataset or not a.secrets_dataset else a.secrets_dataset
@@ -691,7 +757,8 @@ def main():
                 force=a.force)
     elif a.action == "submit":
         submit(a.mode, a.slug, a.resume_from, a.commit, a.audio_source, a.experiment, a.gpu_image,
-               account=a.account, secrets_dataset=secrets_slug)
+               account=a.account, secrets_dataset=secrets_slug,
+               init_weights_s3=a.init_weights_s3, pseudo_labels_s3=a.pseudo_labels_s3)
     elif not a.state:
         p.error("--state is required")
     elif a.action == "poll":
