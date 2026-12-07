@@ -489,7 +489,7 @@ def submit(mode, slug, resume_from=None, commit=None, audio_source="hf", experim
         "kernel_sources": [resume_from] if resume_from else [], "model_sources": [],
     })
     response = api.kernels_push(str(folder), acc=None if mode == "diagnose" and not gpu_image else "NvidiaTeslaT4",
-                                timeout="43200" if mode == "train" else "3600")
+                                timeout="43200" if mode in ("train", "pseudo_label") else "3600")
     errors = getattr(response, "error", None)
     if errors:
         raise RuntimeError(str(errors))
